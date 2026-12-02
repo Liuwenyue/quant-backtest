@@ -1,9 +1,58 @@
-# NVDA / AAOI minute-bar momentum backtest (v0)
+[中文](README.zh.md)
 
-Educational snapshot of an NVDA and AAOI minute-bar momentum backtest (v0). The scripts, bar and trade CSVs, and notes from that snapshot live at the repository root.
+# Minute-bar momentum backtest (educational)
 
-Start with [HANDOVER.md](HANDOVER.md) for the file list, what each version measured, and the data-quality caveats.
+This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and checks whether the old result still stands once the data cleaning and the fills are causal. The sums below are sums of per-trade simple returns on one historical sample. They are not an account curve, not a trading signal, and not a forecast. Nothing here places an order.
 
-Analysis in this repository discusses probability and risk only. It is not trade advice and it is not a trading signal.
+## Run
 
-Alpaca API keys, when used, must come only from the environment variables `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. Do not hardcode or commit them.
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest
+.venv/bin/python -m engine.report
+```
+
+`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+
+## What can be compared with the handover
+
+On `NVDA_v3_clean_bars.csv`, the old close-stop loop in `engine/legacy.py` reproduces the bundled trade files exactly:
+
+| Book | Trades | Sum of stored `net_pct` |
+|---|---|---|
+| v3 clean, no blackout | 56 | **+0.03%** |
+| v3 clean, handover blackout | 38 | **+0.37%** |
+
+Those two numbers use a same-day full-session volume cap and stops checked on the close. They are the baseline. The other bundled files are the earlier record: v1 NVDA 0.40% is −8.30% (127 trades), AAOI v1 is −40.24% (141), NVDA v1 at 0.80% is −4.75% (61), v2 NVDA is +0.17% (24), v2 AAOI is −5.90% (24).
+
+## What is not comparable
+
+- `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
+- The first expanded v2 print (−3.58%) and the polluted blackout print (−0.52%) were discarded in `HANDOVER.md` because Yahoo volume changed between downloads. Do not cite them.
+- The corrected engine below changes the volume cap and the fill. Its sums are not a revision of +0.03%.
+- Yahoo full-market volume and Alpaca IEX volume are different tapes. The engine refuses a frame that mixes `feed=yahoo` with `feed=iex`.
+
+## What the corrected engine changes
+
+The rule itself is unchanged: 15-minute momentum, threshold `max(0.40%, 1.5 × ATR14%)`, VWAP side, volume above 1.2 × SMA20, stop 0.50%, target 1.00%, hold 15 minutes, at most three completed trades a day, next entry only after the exit, 10:00 ET onward.
+
+The mechanics that were not causal are:
+
+- Volume is capped at 5× the expanding median through the current bar. The stored `vol_cap` column is 5× the whole session's median, and 39 of the 56 official signals fall in 10:00–10:59 ET, before that median exists. Tests show the morning cap moves when the afternoon is included, and that the expanding cap does not.
+- The 2026-11-10 13:00 bar (about +6.5% on ordinary volume, given back on the next bar) is isolated. Indicators and stops use the prior close for that bar's high, low, and close. The raw print stays in the CSV.
+- A signal uses a finished bar and the entry is the next bar's open. The stop is checked on the entry bar. A touch is the low or the high. An adverse gap fills at the open, which can be worse than the stop. The same path is also filled at the close. On this sample the worst close-fill is about −1.14%, past the −0.56% that a 0.50% stop plus 0.03% each way would suggest. The bundled v2 files already showed official closes worse than −0.56% (NVDA −1.053%, AAOI −2.027%).
+- 2026-11-27 ends at 13:00 ET. The signal window ends at 12:30 that day, not 15:30.
+- One-way commission is reported at 0.03%, 0.05%, and 0.10%. Borrow is not in the net. The parameter exists and rejects any non-zero rate.
+
+On this one sample, with a causal cap, isolated spike, and stop-or-gap fills, the no-blackout book is 55 trades and the sum of per-trade nets is about **+3.19%** at 0.03% per side, **+0.99%** at 0.05%, and **−4.51%** at 0.10%. The close-fill sum is about +3.32%. The sign is not stable across the commission grid. That is a statement about costs, not a claim of an edge.
+
+Regime labels (session open to session close, ±1%) are applied after the session. They do not filter entries. Up, down, and range days are all in the file. A chronological split keeps the first 10 sessions as the period where the rules were already fixed and reports the later 9 sessions once. Rules are not refit on the later part. One split is not confirmation.
+
+The handover blackout (NFP, CPI, PPI, 2026-11-17, FOMC minutes, PCE) still reproduces the 38-trade file. 2026-11-17 was earnings after the close, so the corrected calendar does not drop that regular session. Dropping it remains available only as the historical control, not as a new search.
+
+## Data
+
+`NVDA_v3_clean_bars.csv` is the Yahoo minute file the handover cleaned with the lookahead cap (7,231 bars, 2026-11-02 through 2026-11-27). Yahoo minute volume in that note changed on a re-download (2,455 of 7,231 volume values, 126 closes). Do not re-fetch Yahoo and treat the new file as the same sample. Do not tune thresholds on it.
+
+`original/alpaca_validate.py` is the validator as imported. The root `alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.

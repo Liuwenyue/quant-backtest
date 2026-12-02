@@ -16,3 +16,9 @@ credentials.yaml
 *.key
 id_rsa
 id_rsa.pub
+
+# Alpaca downloads are local checks, not part of the bundled Yahoo record
+alpaca_*_1m_bars.csv
+
+.pytest_cache/
+results/

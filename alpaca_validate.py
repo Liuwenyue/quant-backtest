@@ -1,49 +1,50 @@
 """
 Alpaca 1-minute data validation — educational only, NOT investment advice.
 
-Purpose: after the user finishes Alpaca registration and generates a
-Paper Trading API key pair, pull NVDA (and optionally AAOI) 1-minute bars
-for ~3 months and check whether the volume is sane — the exact failure
-that poisoned the Yahoo backtests (Yahoo: median 1-min volume 550k,
-max 644M in one minute, 272 bars >5M, volume changed on re-pull).
+Purpose: after a Paper Trading API key pair exists, pull 1-minute bars and
+flag bars that look broken. Isolated bars are listed. They do not by
+themselves fail the rest of the file.
 
 Usage:
-    pip install alpaca-py pandas requests   # alpaca-py optional; REST fallback works without it
-    export APCA_API_KEY_ID='PK...'          # Paper key ID — never paste into chat
-    export APCA_API_SECRET_KEY='...'        # Paper secret — shown only once by Alpaca
-    python3 workspace/quant-demo/alpaca_validate.py [--symbols NVDA,AAOI]
+    export APCA_API_KEY_ID='...'
+    export APCA_API_SECRET_KEY='...'
+    python3 alpaca_validate.py [--symbols NVDA,AAOI]
 
-Keys are read ONLY from environment variables. Nothing is hardcoded,
-nothing is sent anywhere except data.alpaca.markets.
+Keys are read only from those environment variables. If either is unset,
+the script exits before any request. Nothing is hardcoded. Nothing in this
+file places an order.
 
-What "pass" means here:
-  - No 1-min bar with volume > 5M (NVDA full-day volume is ~200-300M;
-    a single minute cannot plausibly print 600M).
-  - No bar with volume > 10x that day's median 1-min volume.
-  - Re-pull stability is checked by the caller (run twice, diff the CSVs).
-  - Price is checked for intraday gaps >5% between consecutive minutes
-    (excluding the first bar of the day, where overnight gaps are real).
-Free Basic / Paper Only is IEX-only data (~2-3% of US volume), so absolute
-volume WILL be much smaller than Yahoo daily volume. That is expected:
-use Alpaca volume only for relative comparisons within Alpaca, not for
-VWAP against full-market volume, and never mix the two sources in one run.
+Free Basic / Paper data is IEX. That volume is a small slice of the
+full-market tape. Do not mix it with Yahoo volume or Yahoo VWAP in one run.
+Open minutes can print more than a later minute, so the open window uses a
+looser volume check than the rest of the session. Outliers are judged
+against that day's median and a rolling median, not one median for the
+whole file.
 """
 import argparse
 import os
 import sys
-from datetime import datetime, timezone
 
 import pandas as pd
 import requests
 
 BASE = "https://data.alpaca.markets/v2/stocks/bars"
-OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 START = "2026-09-01"
-END = "2026-11-27"  # last trading day covered by the Yahoo v2/v3 runs
+END = "2026-11-27"
+
+OPEN_END = "09:44"
+OPEN_DAY_MULTIPLE = 30.0
+OPEN_ABSOLUTE = 20_000_000
+REGULAR_DAY_MULTIPLE = 10.0
+REGULAR_ROLL_MULTIPLE = 10.0
+ROLL_WINDOW = 20
+JUMP = 0.05
+ISOLATED_FAIL_FRACTION = 0.05
 
 
 def fetch_rest(symbol, key, secret, start, end):
-    """Paginated REST fetch; works without alpaca-py installed."""
+    """Paginated REST fetch. No order endpoints are called."""
     headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
     params = {
         "symbols": symbol,
@@ -51,18 +52,16 @@ def fetch_rest(symbol, key, secret, start, end):
         "start": f"{start}T00:00:00Z",
         "end": f"{end}T23:59:59Z",
         "limit": 10000,
-        "feed": "iex",  # free Basic / Paper Only = IEX only; say so explicitly
+        "feed": "iex",
         "sort": "asc",
     }
     rows = []
     while True:
         r = requests.get(BASE, headers=headers, params=params, timeout=30)
         if r.status_code == 401:
-            sys.exit("401: key/secret rejected — check the Paper key pair, "
-                     "or regenerate it (secret is shown only once).")
+            sys.exit("401: key/secret rejected. Check the Paper key pair.")
         if r.status_code == 403:
-            sys.exit("403: this key has no market-data access for this feed — "
-                     "confirm the account is Paper Trading / Basic.")
+            sys.exit("403: this key cannot read the IEX feed.")
         r.raise_for_status()
         data = r.json()
         rows.extend(data.get("bars", {}).get(symbol, []))
@@ -74,67 +73,113 @@ def fetch_rest(symbol, key, secret, start, end):
     if df.empty:
         return df
     df["ts"] = pd.to_datetime(df["t"], utc=True)
-    df = df.rename(columns={"o": "open", "h": "high", "l": "low",
-                            "c": "close", "v": "volume"})
-    return df[["ts", "open", "high", "low", "close", "volume"]].sort_values("ts")
+    df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+    df["feed"] = "iex"
+    return df[["ts", "open", "high", "low", "close", "volume", "feed"]].sort_values("ts")
 
 
-def check(df, symbol):
+def _prepare(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["et"] = out["ts"].dt.tz_convert("America/New_York")
+    out["date"] = out["et"].dt.date.astype(str)
+    out["time"] = out["et"].dt.strftime("%H:%M")
+    out["day_median"] = out.groupby("date")["volume"].transform("median")
+    out["roll_median"] = out.groupby("date")["volume"].transform(
+        lambda s: s.rolling(ROLL_WINDOW, min_periods=5).median()
+    )
+    out["prev_close"] = out.groupby("date")["close"].shift(1)
+    return out
+
+
+def isolated_mask(df: pd.DataFrame) -> pd.Series:
+    """True on bars that should be held out of a later study."""
+    open_bar = df["time"] <= OPEN_END
+    vol_open = open_bar & (
+        (df["volume"] > OPEN_DAY_MULTIPLE * df["day_median"]) | (df["volume"] > OPEN_ABSOLUTE)
+    )
+    vol_regular = (~open_bar) & (
+        (df["volume"] > REGULAR_DAY_MULTIPLE * df["day_median"])
+        | (df["roll_median"].notna() & (df["volume"] > REGULAR_ROLL_MULTIPLE * df["roll_median"]))
+    )
+    jump = df["prev_close"].notna() & ((df["close"] / df["prev_close"] - 1.0).abs() > JUMP)
+    return vol_open | vol_regular | jump
+
+
+def check(df: pd.DataFrame, symbol: str) -> dict:
     print(f"\n=== {symbol}: {len(df)} bars ===")
     if df.empty:
         print("FAIL: no bars returned.")
-        return False
-    df["et"] = df["ts"].dt.tz_convert("America/New_York")
-    df["date"] = df["et"].dt.date
-    per_day = df.groupby("date").size()
-    print(f"Days: {df['date'].nunique()}, bars/day median {per_day.median():.0f}, "
-          f"min {per_day.min()}, max {per_day.max()}")
-    print(f"Price {df['close'].iloc[0]:.2f} -> {df['close'].iloc[-1]:.2f}")
-    med_vol = df["volume"].median()
-    max_vol = df["volume"].max()
-    day_total = df.groupby("date")["volume"].sum()
-    print(f"1-min volume: median {med_vol:,.0f}, max {max_vol:,.0f}, "
-          f"daily total median {day_total.median():,.0f}")
-    bad_abs = (df["volume"] > 5_000_000).sum()
-    bad_rel = (df["volume"] > 10 * med_vol).sum()
-    print(f"Bars >5M volume: {bad_abs}  |  bars >10x median: {bad_rel}")
-    # Intraday jumps >5% between consecutive minutes (skip day-open bars).
-    df["prev_close"] = df["close"].shift(1)
-    df["same_day"] = df["date"] == df["date"].shift(1)
-    jumps = df[df["same_day"] & ((df["close"] / df["prev_close"] - 1).abs() > 0.05)]
-    print(f"Intraday >5% minute-to-minute jumps: {len(jumps)}")
-    ok = bad_abs == 0 and bad_rel == 0 and len(jumps) == 0
-    print("VERDICT:", "PASS — volume looks sane, safe to rerun v2 on this data"
-          if ok else "FAIL — volume/jumps look broken, do NOT rerun v2 on this data yet")
-    return ok
+        return {"symbol": symbol, "bars": 0, "isolated": 0, "verdict": "FAIL"}
+    prepared = _prepare(df)
+    per_day = prepared.groupby("date").size()
+    print(
+        f"Days: {prepared['date'].nunique()}, bars/day median {per_day.median():.0f}, "
+        f"min {per_day.min()}, max {per_day.max()}"
+    )
+    print(f"Price {prepared['close'].iloc[0]:.2f} -> {prepared['close'].iloc[-1]:.2f}")
+    day_total = prepared.groupby("date")["volume"].sum()
+    print(
+        f"1-min volume: median of daily medians "
+        f"{prepared.groupby('date')['day_median'].first().median():,.0f}, "
+        f"max bar {prepared['volume'].max():,.0f}, "
+        f"daily total median {day_total.median():,.0f}"
+    )
+    bad = isolated_mask(prepared)
+    isolated = prepared.loc[bad, ["ts", "time", "open", "high", "low", "close", "volume"]].copy()
+    isolated.insert(0, "symbol", symbol)
+    print(f"Isolated bars: {len(isolated)}")
+    if len(isolated):
+        print(isolated.head(20).to_string(index=False))
+    fraction = len(isolated) / len(prepared)
+    if fraction > ISOLATED_FAIL_FRACTION:
+        verdict = "FAIL"
+        print(
+            f"VERDICT: FAIL — {fraction:.1%} of bars are isolated. "
+            "Do not study this file until the feed is understood."
+        )
+    elif len(isolated):
+        verdict = "PASS_WITH_ISOLATED_BARS"
+        print(
+            "VERDICT: PASS_WITH_ISOLATED_BARS — hold those bars out. "
+            "The rest of the file is not failed. Do not mix this IEX volume with Yahoo volume."
+        )
+    else:
+        verdict = "PASS"
+        print("VERDICT: PASS — no isolated bars under the daily and rolling checks.")
+    return {
+        "symbol": symbol,
+        "bars": int(len(prepared)),
+        "isolated": int(len(isolated)),
+        "verdict": verdict,
+        "isolated_rows": isolated,
+    }
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--symbols", default="NVDA",
-                    help="comma-separated, e.g. NVDA,AAOI")
+    ap.add_argument("--symbols", default="NVDA")
     ap.add_argument("--start", default=START)
     ap.add_argument("--end", default=END)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     key = os.environ.get("APCA_API_KEY_ID")
     secret = os.environ.get("APCA_API_SECRET_KEY")
     if not key or not secret:
-        sys.exit("Missing APCA_API_KEY_ID / APCA_API_SECRET_KEY in environment. "
-                 "Generate a Paper Trading key pair in the Alpaca dashboard "
-                 "(Paper Trading toggle on, API Keys panel, Generate New Key), "
-                 "copy the secret immediately — it is shown only once — and "
-                 "export both variables. Never paste keys into chat.")
-    all_ok = True
+        sys.exit(
+            "Missing APCA_API_KEY_ID / APCA_API_SECRET_KEY. "
+            "No request was sent. Export a Paper key pair if you want a data check. "
+            "Do not paste keys into chat or commit them."
+        )
+    verdicts = []
     for sym in [s.strip().upper() for s in args.symbols.split(",") if s.strip()]:
         df = fetch_rest(sym, key, secret, args.start, args.end)
         out = os.path.join(OUT_DIR, f"alpaca_{sym}_1m_bars.csv")
         df.to_csv(out, index=False)
         print(f"Saved: {out}")
-        all_ok = check(df, sym) and all_ok
-    print("\nOverall:", "PASS" if all_ok else "FAIL — see above")
-    print("Next step if PASS: rerun v2 (workspace/quant-demo/v2_backtest.py logic) "
-          "on alpaca_NVDA_1m_bars.csv, same rules, and compare with the Yahoo "
-          "v2 result (NVDA 8-day +0.17%, 19-day -3.58% on dirty data).")
+        result = check(df, sym)
+        verdicts.append(result["verdict"])
+    failed = [v for v in verdicts if v == "FAIL"]
+    print("\nOverall:", "FAIL" if failed else "PASS")
+    print("IEX volume stays in its own file. It is not a Yahoo VWAP input.")
 
 
 if __name__ == "__main__":
