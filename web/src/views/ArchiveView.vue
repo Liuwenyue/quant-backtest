@@ -110,6 +110,10 @@ const showMom = computed(() => rows.value.some((row) => row.mom != null));
           <strong>{{ t("archive.aaoiTitle") }}</strong>
           {{ t("archive.aaoiBody") }}
           {{ t("archive.entryMisses") }}: {{ detail.kline_entry_misses }} / {{ detail.trade_count }}.
+          <span v-if="detail.engine_replay_net_pct != null">
+            {{ t("archive.replay") }}: {{ fmtPct(detail.engine_replay_net_pct, 3) }}
+            ({{ detail.engine_replay_trades }}).
+          </span>
         </p>
         <div class="cards">
           <div class="metric"><span>{{ t("overview.trades") }}</span><strong>{{ detail.trade_count }}</strong></div>

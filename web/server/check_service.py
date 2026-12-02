@@ -57,7 +57,7 @@ def main() -> None:
     if caps["official"] is not False:
         fail("caps labeled official")
 
-    if workspace["sample"]["buy_hold_2dp"] != -27.72:
+    if workspace["sample"]["buy_hold_2dp"] != -27.51 or workspace["sample"]["buy_hold_definition"] != "engine.evaluate.buy_and_hold":
         fail(f"buy hold {workspace['sample']}")
     if workspace["constants"]["borrow_annual"] != 0:
         fail("borrow")
@@ -78,6 +78,22 @@ def main() -> None:
         fail(f"aaoi v2 {aaoi['net_pct']} bars={aaoi['bars'] is not None}")
     if aaoi["kline_entry_misses"] != 2:
         fail(f"aaoi alignment {aaoi['kline_entry_matches']} {aaoi['kline_entry_misses']}")
+    if aaoi["engine_replay_trades"] != 24 or aaoi["engine_replay_net_pct"] != -2.733:
+        fail(f"aaoi replay {aaoi.get('engine_replay_net_pct')} {aaoi.get('engine_replay_trades')}")
+    variants = {book["id"]: book for book in workspace["cap_variants"]}
+    if variants["fullday"]["official"] or variants["fullday"]["trades"] != 56 or variants["fullday"]["net_pct_2dp"] != 0.03:
+        fail(f"fullday cap {variants['fullday']}")
+    if variants["expanding"]["trades"] != 55 or variants["expanding"]["net_pct_2dp"] != 2.25:
+        fail(f"expanding cap {variants['expanding']}")
+    if variants["prior_day"]["official"] or variants["prior_day"]["net_pct_2dp"] != 0.05:
+        fail(f"prior-day cap {variants['prior_day']}")
+    if variants["uncapped"]["net_pct_2dp"] != -1.26:
+        fail(f"uncapped {variants['uncapped']}")
+    cold = service.run_payload("none", False)
+    if cold["official"] or cold["enforce_warmup"] or cold["trade_count"] != 55:
+        fail(f"warmup off {cold['trade_count']} {cold['enforce_warmup']}")
+    if cold["fee_grid_stop"][0]["net_pct_2dp"] != 3.19:
+        fail("warmup off moved the locked diagnostic sum")
 
     nvda_v1 = service.archive_detail("nvda-v1")
     if nvda_v1["net_pct_2dp"] != -8.30 or nvda_v1["trade_count"] != 127:

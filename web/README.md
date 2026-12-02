@@ -8,7 +8,7 @@ Offline Vue 3 + Vite workbench for the bundled NVDA / AAOI minute-bar sample. Ca
 
 ### Run
 
-From the repository root, install the adapter's Python dependencies (pandas and numpy; vectorbt is not required):
+From the repository root, install the adapter's Python dependencies. `exchange_calendars` is pinned to 4.13.1 because the engine refuses any other version. vectorbt is not imported:
 
 ```bash
 pip install -r web/server/requirements.txt
@@ -36,7 +36,9 @@ python3 server/app.py
 
 Open http://127.0.0.1:8787 .
 
-`npm run check` runs the same adapter smoke check. On this machine it passed: official legacy replay is 56 trades at +0.03% and 38 trades at +0.37%; the corrected no-blackout fee grid is +3.19% / +0.99% / −4.51% at 55 trades.
+`npm run check` runs the same adapter smoke check. The official account stays 56 trades at +0.03% and 38 trades at +0.37%. With the warmup guard on, the corrected fee grid stays +3.19% / +0.99% / −4.51% at 55 trades.
+
+`engine.backtest.run` is called with `enforce_warmup` (default on) and no circuit breaker. Stop, target, hold, and threshold are still not arguments. Cap variants and the AAOI K-line replay come from `engine.diagnostics`. Buy-and-hold is `engine.evaluate.buy_and_hold` (first open to last close).
 
 ### What the page calls
 
@@ -104,7 +106,9 @@ python3 server/app.py
 
 打开 http://127.0.0.1:8787 。
 
-`npm run check` 会跑适配器烟测。本机结果：旧版回放正式账户是 56 笔 +0.03% 和 38 笔 +0.37%；修正引擎在不黑名单时的手续费表是 55 笔，+3.19% / +0.99% / −4.51%。
+`npm run check` 会跑适配器烟测。正式账户仍是 56 笔 +0.03% 和 38 笔 +0.37%。修正引擎在预热保护打开时仍是 55 笔，+3.19% / +0.99% / −4.51%。适配器会安装 `exchange_calendars==4.13.1`，因为 `engine.calendar` 拒绝其他版本。不导入 vectorbt。
+
+`engine.backtest.run` 会带上 `enforce_warmup`（默认打开），不传熔断器。止损、止盈、持有根数和阈值仍然不是参数。封顶对照和 AAOI K 线重放来自 `engine.diagnostics`。买入持有是 `engine.evaluate.buy_and_hold`（第一根开盘到最后一根收盘）。
 
 ### 页面调用了什么
 

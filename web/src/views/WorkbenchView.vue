@@ -16,6 +16,7 @@ const error = ref("");
 const workspace = ref(null);
 const bars = ref([]);
 const blackout = ref("none");
+const warmup = ref(true);
 const fill = ref("stop");
 const costKey = ref("0.0003");
 const view = ref("diagnostic");
@@ -135,6 +136,7 @@ const model = computed(() => {
     fees: viewModel.summary.fees_pct,
     buyHold: file.buy_hold_pct,
     buyHold2: file.buy_hold_2dp,
+    firstOpen: file.first_open,
     firstClose: file.first_close,
     lastClose: file.last_close,
     matches: viewModel.matches,
@@ -143,7 +145,7 @@ const model = computed(() => {
 });
 
 const days = computed(() => sample.value?.session_dates || []);
-const dirty = computed(() => current.value && current.value.blackout !== blackout.value);
+const dirty = computed(() => current.value && (current.value.blackout !== blackout.value || current.value.enforce_warmup !== warmup.value));
 const showMom = computed(() => shown.value?.trades.some((row) => row.mom != null));
 const referenceFees = computed(() => reference.value?.fee_grid_stop || []);
 const closeReference = computed(() => reference.value?.fills.close.by_cost["0.0003"]);
@@ -219,7 +221,7 @@ async function runBacktest() {
   running.value = true;
   error.value = "";
   try {
-    current.value = await postJson("/api/run", { blackout: blackout.value });
+    current.value = await postJson("/api/run", { blackout: blackout.value, enforce_warmup: warmup.value });
     view.value = "diagnostic";
   } catch (err) {
     error.value = err.message;
@@ -278,12 +280,12 @@ function exportComparison() {
 async function exportEngine() {
   if (view.value === "official-none") await downloadExport({ kind: "official", blackout: "none", layout: "engine" });
   else if (view.value === "official-handover") await downloadExport({ kind: "official", blackout: "handover", layout: "engine" });
-  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, layout: "engine" });
+  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, enforce_warmup: current.value.enforce_warmup, layout: "engine" });
 }
 
 async function exportTable() {
   if (view.value.startsWith("official")) await exportEngine();
-  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, layout: "table" });
+  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, enforce_warmup: current.value.enforce_warmup, layout: "table" });
 }
 
 onMounted(async () => {
@@ -373,6 +375,13 @@ watch(shown, (value) => {
               <option value="handover">{{ t("controls.handover") }}</option>
             </select>
           </label>
+          <div>
+            <span class="note">{{ t("controls.warmup") }}</span>
+            <div class="choices">
+              <button type="button" class="ghost" :class="{ on: warmup }" @click="warmup = true">{{ t("controls.warmupOn") }}</button>
+              <button type="button" class="ghost" :class="{ on: !warmup }" @click="warmup = false">{{ t("controls.warmupOff") }}</button>
+            </div>
+          </div>
           <button type="button" :disabled="running" @click="runBacktest">{{ running ? t("controls.running") : t("controls.run") }}</button>
           <div>
             <span class="note">{{ t("controls.fill") }}</span>
@@ -455,6 +464,28 @@ watch(shown, (value) => {
         <p v-if="current" class="note">{{ t("diag.differs") }}: {{ current.exit_price_differs }} / {{ current.trade_count }}</p>
         <h3>{{ t("diag.caps") }}</h3>
         <p class="note">{{ t("diag.capsNote") }}</p>
+        <h3>{{ t("diag.capVariants") }}</h3>
+        <p class="note">{{ t("diag.capVariantsNote") }}</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="left">{{ t("compare.book") }}</th>
+                <th>{{ t("overview.trades") }}</th>
+                <th>{{ t("overview.net") }}</th>
+                <th>{{ t("overview.exact") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="book in workspace.cap_variants" :key="book.id">
+                <td class="left"><span class="badge no">{{ t("notOfficial") }}</span> {{ t(`diag.cap.${book.id}`) }}</td>
+                <td>{{ book.trades }}</td>
+                <td :class="tone(book.net_pct_2dp)">{{ fmtPct(book.net_pct_2dp, 2) }}</td>
+                <td :class="tone(book.net_pct)">{{ fmtPct(book.net_pct, 3) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-if="caps" class="cards">
           <div class="metric"><span>{{ t("diag.barsDiffer") }}</span><strong>{{ caps.cleaned_volume_differs }}</strong><em>/ {{ caps.bars }}</em></div>
           <div class="metric"><span>{{ t("diag.storedMatch") }}</span><strong>{{ caps.full_day_matches_stored_volume ? t("diag.yes") : caps.stored_volume_mismatch_bars }}</strong></div>
