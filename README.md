@@ -24,11 +24,12 @@ On `NVDA_v3_clean_bars.csv`, the old close-stop loop in `engine/legacy.py` repro
 | v3 clean, no blackout | 56 | **+0.03%** |
 | v3 clean, handover blackout | 38 | **+0.37%** |
 
-Those two numbers use a same-day full-session volume cap and stops checked on the close. They are the baseline. The other bundled files are the earlier record: v1 NVDA 0.40% is −8.30% (127 trades), AAOI v1 is −40.24% (141), NVDA v1 at 0.80% is −4.75% (61), v2 NVDA is +0.17% (24), v2 AAOI is −5.90% (24).
+Those two numbers use a same-day full-session volume cap and stops checked on the close. They are the baseline. The other bundled files are the earlier record: v1 NVDA 0.40% is −8.30% (127 trades), AAOI v1 is −40.24% (141), NVDA v1 at 0.80% is −4.75% (61), v2 NVDA is +0.17% (24), v2 AAOI is −5.90% (24). The locked AAOI v2 trade file is still −5.90%, but that total cannot be reproduced from the current bundled bars: a replay on `AAOI_1m_bars.csv` is −2.733%. Do not invent bars or change the rule to force −5.90%.
 
 ## What is not comparable
 
 - `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
+- The locked AAOI v2 file (−5.90%, 24 trades) cannot be reproduced from the current bundled bars (replay on `AAOI_1m_bars.csv` is −2.733%). It remains a historical lock, not a target to fit.
 - The first expanded v2 print (−3.58%) and the polluted blackout print (−0.52%) were discarded in `HANDOVER.md` because Yahoo volume changed between downloads. Do not cite them.
 - The corrected engine below changes the volume cap and the fill. Its sums are not a revision of +0.03%.
 - Yahoo full-market volume and Alpaca IEX volume are different tapes. The engine refuses a frame that mixes `feed=yahoo` with `feed=iex`.
