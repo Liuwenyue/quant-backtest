@@ -12,31 +12,12 @@ import numpy as np
 import pandas as pd
 
 from engine.clean import causal_expanding_cap, same_day_median_cap
-from engine.legacy import run_close_stops
+from engine.legacy import close_stop_features, run_close_stops
 
 
 def _features(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
-    out = df[["open", "high", "low", "close", "date", "time"]].copy()
-    out["volume"] = volume.to_numpy(dtype=float)
-    out["typ"] = (out["high"] + out["low"] + out["close"]) / 3.0
-    out["pv"] = out["typ"] * out["volume"]
-    out["vwap"] = out.groupby("date")["pv"].cumsum() / out.groupby("date")["volume"].cumsum()
-    prev = out["close"].shift(1)
-    tr = pd.concat(
-        [
-            (out["high"] - out["low"]).abs(),
-            (out["high"] - prev).abs(),
-            (out["low"] - prev).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    out["atr"] = tr.rolling(14).mean()
-    out["atr_pct"] = out["atr"] / out["close"]
-    out["thresh"] = np.maximum(0.004, 1.5 * out["atr_pct"])
-    out["mom15"] = out["close"] / out["close"].shift(15) - 1.0
-    out.loc[out["date"].to_numpy() != out["date"].shift(15).to_numpy(), "mom15"] = np.nan
-    out["vol_sma20"] = out["volume"].rolling(20).mean()
-    return out
+    """Old-loop features. The threshold floor stays the locked 0.004."""
+    return close_stop_features(df, volume)
 
 
 def old_loop_with_cap(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:

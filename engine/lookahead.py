@@ -69,8 +69,9 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
     times = frame["time"].astype(str).to_numpy()
     window_end = np.array([ends.get(day, "00:00") for day in dates])
     in_window = (times >= SIGNAL_START) & (times <= window_end)
+    volume_column = "vol_signal" if "vol_signal" in frame.columns else "vol_causal"
     finite = np.ones(n, dtype=bool)
-    for column in ("mom15", "thresh", "vol_sma20", "vwap", "exec_close", "vol_causal"):
+    for column in ("mom15", "thresh", "vol_sma20", "vwap", "exec_close", volume_column):
         finite &= ~np.isnan(frame[column].to_numpy(dtype=float))
     ready = np.ones(n, dtype=bool)
     if enforce_warmup:
@@ -78,7 +79,7 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
     mom = frame["mom15"].to_numpy(dtype=float)
     thresh = frame["thresh"].to_numpy(dtype=float)
     close = frame["exec_close"].to_numpy(dtype=float)
-    volume = frame["vol_causal"].to_numpy(dtype=float)
+    volume = frame[volume_column].to_numpy(dtype=float)
     average = frame["vol_sma20"].to_numpy(dtype=float)
     eligible = in_window & finite & ready & ~frame["isolated_spike"].to_numpy(dtype=bool)
     long = eligible & (mom > thresh) & (close > frame["vwap"].to_numpy(dtype=float)) & (volume > VOLUME_MULTIPLE * average)

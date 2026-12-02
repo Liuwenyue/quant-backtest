@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from engine.constants import CAP_MULTIPLE, SPIKE_JUMP, SPIKE_REVERT_FRACTION, SPIKE_VOLUME_MULTIPLE
+from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
 
 
 def expanding_median(values: np.ndarray) -> np.ndarray:
@@ -126,7 +127,27 @@ def assert_single_feed(df: pd.DataFrame) -> None:
         )
 
 
-def prepare_prices(df: pd.DataFrame) -> pd.DataFrame:
+def capped_volume(
+    volume: pd.Series,
+    dates: pd.Series,
+    cap_multiple: float = CAP_MULTIPLE,
+    cap_mode: str = "expanding",
+) -> pd.Series:
+    """Volume after one of the two existing caps.
+
+    ``same_session`` is the official full-session median and can see later
+    bars. ``expanding`` uses only volume from the session open through the
+    current bar, so a prefix of the session does not change when the
+    afternoon is appended.
+    """
+    if cap_mode == CAP_SAME_SESSION:
+        return same_day_median_cap(volume, dates, cap_multiple)
+    if cap_mode == CAP_EXPANDING:
+        return causal_expanding_cap(volume, dates, cap_multiple)
+    raise ValueError(f"cap_mode must be one of {CAP_MODES}")
+
+
+def prepare_prices(df: pd.DataFrame, *, cap_multiple: float = CAP_MULTIPLE) -> pd.DataFrame:
     """Return a frame with causal volume and spike-neutral prices for indicators.
 
     Original OHLC columns are kept. Execution prices used for stops ignore an
@@ -150,6 +171,6 @@ def prepare_prices(df: pd.DataFrame) -> pd.DataFrame:
     out.loc[spike, "exec_high"] = prev_close[spike]
     out.loc[spike, "exec_low"] = prev_close[spike]
     out.loc[spike, "exec_close"] = prev_close[spike]
-    out["vol_causal"] = causal_expanding_cap(out["vol_raw"], out["date"])
-    out["vol_lookahead"] = same_day_median_cap(out["vol_raw"], out["date"])
+    out["vol_causal"] = causal_expanding_cap(out["vol_raw"], out["date"], cap_multiple)
+    out["vol_lookahead"] = same_day_median_cap(out["vol_raw"], out["date"], cap_multiple)
     return out
