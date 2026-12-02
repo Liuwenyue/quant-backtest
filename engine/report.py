@@ -61,10 +61,12 @@ def main() -> None:
     raw = load_bars("NVDA_v2_expanded_bars.csv")
     diag = cap_diagnostics(raw)
     exp_net = float(f"{diag['expanding']['net_pct'].sum():.2f}")
+    prior_net = float(f"{diag['prior_day']['net_pct'].sum():.2f}")
     print(
-        "Diagnostic only, not a baseline and not an optimization result: "
-        f"the old close-stop loop with an expanding-median cap is {exp_net:.2f}% "
-        f"({len(diag['expanding'])} trades). The locked figure remains +0.03%."
+        "Diagnostics only, not baselines and not optimization results: "
+        f"expanding-median cap {exp_net:.2f}% ({len(diag['expanding'])} trades); "
+        f"prior-day-median cap {prior_net:.2f}% ({len(diag['prior_day'])} trades). "
+        "The locked figure remains +0.03%."
     )
     corrected = run(bars)
     print(

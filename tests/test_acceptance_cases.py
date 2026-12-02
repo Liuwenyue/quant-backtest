@@ -54,8 +54,11 @@ def test_expanding_cap_diagnostic_is_not_used_as_the_baseline():
     assert float(f"{diag['expanding']['net_pct'].sum():.2f}") == 2.25
     assert len(diag["uncapped"]) == 55
     assert float(f"{diag['uncapped']['net_pct'].sum():.2f}") == -1.26
-    # The diagnostic disagrees with the locked baseline. It does not replace it.
+    assert len(diag["prior_day"]) == 56
+    assert float(f"{diag['prior_day']['net_pct'].sum():.2f}") == 0.05
+    # Both causal diagnostics disagree with the locked +0.03% book. Neither replaces it.
     assert float(f"{diag['expanding']['net_pct'].sum():.2f}") != 0.03
+    assert float(f"{diag['prior_day']['net_pct'].sum():.2f}") != 0.03
 
 
 def test_entry_bar_and_high_low_stops_on_the_evidence_trades():
