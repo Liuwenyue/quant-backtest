@@ -1,12 +1,14 @@
 <p>
-  <a href="README.md"><kbd>English</kbd></a>
+  <a href="README.md"><img alt="English" src="assets/readme/en-off.svg"></a>
   &nbsp;
-  <a href="README.zh.md"><kbd><strong>中文</strong></kbd></a>
+  <a href="README.zh.md"><img alt="中文" src="assets/readme/zh-on.svg"></a>
 </p>
 
 # 分钟线动量回测（教学）
 
-这个仓库重放一套事先写定的 NVDA / AAOI 分钟动量规则，并检查：把成交量清洗和成交假设改成当时已经知道的信息之后，旧结果还是否是同一本账。下面的数字都是单笔简单收益的加总，不是账户净值曲线，不是交易信号，也不是对未来的预测。这是一份关于概率和风险的教学回测，不是投资建议，这里也不会下单。
+这个仓库重放一套事先写定的 NVDA / AAOI 分钟动量规则，并检查：把成交量清洗和成交假设改成当时已经知道的信息之后，旧结果还是否是同一本账。下面的数字都是单笔简单收益的加总，不是账户净值曲线，不是交易信号，也不是对未来的预测。
+
+这是一份关于概率和风险的教学回测，不是投资建议，这里也不会下单。
 
 ## 怎么跑
 
@@ -17,7 +19,9 @@ python3 -m venv .venv
 .venv/bin/python -m engine.report
 ```
 
-`pytest` 锁住随包 CSV 的合计，也锁住修正后的引擎。`python -m engine.report` 打印同一组数字。验收脚本请把 `QUANT_NEW_ENGINE_DIR` 设为本仓库的根目录，以便 `engine.backtest` 这类导入能解析。不要指到 `engine` 包目录本身。没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
+`pytest` 锁住随包 CSV 的合计，也锁住修正后的引擎。`python -m engine.report` 打印同一组数字。验收脚本请把 `QUANT_NEW_ENGINE_DIR` 设为本仓库的根目录，以便 `engine.backtest` 这类导入能解析。不要指到 `engine` 包目录本身。
+
+没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
 
 ## 哪些数字可以和交接文档对照
 

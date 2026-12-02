@@ -1,12 +1,14 @@
 <p>
-  <a href="README.md"><kbd><strong>English</strong></kbd></a>
+  <a href="README.md"><img alt="English" src="assets/readme/en-on.svg"></a>
   &nbsp;
-  <a href="README.zh.md"><kbd>中文</kbd></a>
+  <a href="README.zh.md"><img alt="中文" src="assets/readme/zh-off.svg"></a>
 </p>
 
 # Minute-bar momentum backtest (educational)
 
-This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and checks whether the old result still stands once the data cleaning and the fills are causal. The sums below are sums of per-trade simple returns on one historical sample. They are not an account curve, not a trading signal, and not a forecast. This is an educational backtest about probability and risk. It is not investment advice, and nothing here places an order.
+This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and checks whether the old result still stands once the data cleaning and the fills are causal. The sums below are sums of per-trade simple returns on one historical sample. They are not an account curve, not a trading signal, and not a forecast.
+
+This is an educational backtest about probability and risk. It is not investment advice, and nothing here places an order.
 
 ## Run
 
@@ -17,7 +19,9 @@ python3 -m venv .venv
 .venv/bin/python -m engine.report
 ```
 
-`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's root directory, so imports such as `engine.backtest` resolve. Do not point it at the `engine` package folder. Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's root directory, so imports such as `engine.backtest` resolve. Do not point it at the `engine` package folder.
+
+Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
 
 ## What can be compared with the handover
 
