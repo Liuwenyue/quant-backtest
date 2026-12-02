@@ -3,6 +3,10 @@
 Rules are the frozen v2 set. Nothing here searches thresholds, stops, or
 blackout dates for a higher sample sum. Circuit breakers default to off and
 do not supply a threshold.
+
+Optional stop, target (take-profit), hold, threshold, cap_multiple, and
+cap_mode default to those locked rules. The default cap mode is the causal
+expanding median; same_session is the official full-session median.
 """
 
 from __future__ import annotations
@@ -15,29 +19,46 @@ from engine.clean import prepare_prices
 from engine.constants import (
     ATR_MULTIPLE,
     ATR_WINDOW,
+    CAP_MULTIPLE,
     COST_PER_SIDE,
-    HOLD_BARS,
     MAX_COMPLETED_TRADES_PER_DAY,
     MOM_WINDOW,
-    STOP,
-    TARGET,
     THRESH_FLOOR,
     VOL_SMA_WINDOW,
     VOLUME_MULTIPLE,
 )
 from engine.costs import net_of_commission
 from engine.fills import walk_exit
+from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION, RuleParams, resolve_rules
 from engine.session import session_ends
 from engine.snapshot import assert_snapshot_identity
 from engine.warmup import warmup_start_index
 
 
-def add_features(df: pd.DataFrame, *, partial_warmup: bool = False) -> pd.DataFrame:
-    """ATR(14) and volume SMA(20). Partial windows are only for the startup table."""
-    out = prepare_prices(df)
+def add_features(
+    df: pd.DataFrame,
+    *,
+    partial_warmup: bool = False,
+    threshold: float = THRESH_FLOOR,
+    cap_multiple: float = CAP_MULTIPLE,
+    cap_mode: str = CAP_EXPANDING,
+) -> pd.DataFrame:
+    """ATR(14) and volume SMA(20). Partial windows are only for the startup table.
+
+    ``cap_mode="expanding"`` keeps the causal volume. ``same_session`` uses
+    the official full-session median for VWAP and the volume filter. The
+    default is the causal cap already locked for this engine.
+    """
+    if cap_mode not in CAP_MODES:
+        raise ValueError(f"cap_mode must be one of {CAP_MODES}")
+    out = prepare_prices(df, cap_multiple=cap_multiple)
+    if cap_mode == CAP_SAME_SESSION:
+        out["vol_signal"] = out["vol_lookahead"]
+    else:
+        out["vol_signal"] = out["vol_causal"]
     out["typ"] = (out["exec_high"] + out["exec_low"] + out["exec_close"]) / 3.0
-    out["pv"] = out["typ"] * out["vol_causal"]
-    out["vwap"] = out.groupby("date")["pv"].cumsum() / out.groupby("date")["vol_causal"].cumsum()
+    out["pv"] = out["typ"] * out["vol_signal"]
+    out["vwap"] = out.groupby("date")["pv"].cumsum() / out.groupby("date")["vol_signal"].cumsum()
     prev = out["exec_close"].shift(1)
     tr = pd.concat(
         [
@@ -51,10 +72,10 @@ def add_features(df: pd.DataFrame, *, partial_warmup: bool = False) -> pd.DataFr
     vol_min = 1 if partial_warmup else VOL_SMA_WINDOW
     out["atr"] = tr.rolling(ATR_WINDOW, min_periods=atr_min).mean()
     out["atr_pct"] = out["atr"] / out["exec_close"]
-    out["thresh"] = np.maximum(THRESH_FLOOR, ATR_MULTIPLE * out["atr_pct"])
+    out["thresh"] = np.maximum(threshold, ATR_MULTIPLE * out["atr_pct"])
     out["mom15"] = out["exec_close"] / out["exec_close"].shift(MOM_WINDOW) - 1.0
     out.loc[out["date"].to_numpy() != out["date"].shift(MOM_WINDOW).to_numpy(), "mom15"] = np.nan
-    out["vol_sma20"] = out["vol_causal"].rolling(VOL_SMA_WINDOW, min_periods=vol_min).mean()
+    out["vol_sma20"] = out["vol_signal"].rolling(VOL_SMA_WINDOW, min_periods=vol_min).mean()
     return out
 
 
@@ -64,19 +85,19 @@ def bar_signal(row, session_end: str) -> int:
 
     if bool(row["isolated_spike"]) or not in_signal_window(str(row["time"]), session_end):
         return 0
-    for key in ("mom15", "thresh", "vol_sma20", "vwap", "exec_close", "vol_causal"):
+    for key in ("mom15", "thresh", "vol_sma20", "vwap", "exec_close", "vol_signal"):
         if pd.isna(row[key]):
             return 0
     if (
         row["mom15"] > row["thresh"]
         and row["exec_close"] > row["vwap"]
-        and row["vol_causal"] > VOLUME_MULTIPLE * row["vol_sma20"]
+        and row["vol_signal"] > VOLUME_MULTIPLE * row["vol_sma20"]
     ):
         return 1
     if (
         row["mom15"] < -row["thresh"]
         and row["exec_close"] < row["vwap"]
-        and row["vol_causal"] > VOLUME_MULTIPLE * row["vol_sma20"]
+        and row["vol_signal"] > VOLUME_MULTIPLE * row["vol_sma20"]
     ):
         return -1
     return 0
@@ -89,10 +110,23 @@ def entry_signal(row, session_end: str, *, position: int, enforce_warmup: bool =
     return bar_signal(row, session_end)
 
 
-def raw_signals(df: pd.DataFrame, *, enforce_warmup: bool = True) -> list[tuple[int, int]]:
+def raw_signals(
+    df: pd.DataFrame,
+    *,
+    enforce_warmup: bool = True,
+    threshold: float = THRESH_FLOOR,
+    cap_multiple: float = CAP_MULTIPLE,
+    cap_mode: str = CAP_EXPANDING,
+) -> list[tuple[int, int]]:
     """Entry signals before the daily trade cap and the open-position rule."""
     assert_snapshot_identity(df)
-    frame = add_features(df, partial_warmup=not enforce_warmup)
+    frame = add_features(
+        df,
+        partial_warmup=not enforce_warmup,
+        threshold=threshold,
+        cap_multiple=cap_multiple,
+        cap_mode=cap_mode,
+    )
     ends = session_ends(frame["date"], frame["time"])
     found: list[tuple[int, int]] = []
     last = len(frame) - 1
@@ -112,15 +146,41 @@ def run(
     *,
     enforce_warmup: bool = True,
     breaker: CircuitBreaker | None = None,
+    rules: RuleParams | None = None,
+    stop: float | None = None,
+    target: float | None = None,
+    hold: int | None = None,
+    threshold: float | None = None,
+    cap_multiple: float | None = None,
+    cap_mode: str | None = None,
 ) -> pd.DataFrame:
     """Stateful loop: at most 3 completed trades a day, and only after the prior exit.
 
     ``enforce_warmup`` drops bars before ATR(14) and volume SMA(20) are both
-    complete. ``breaker`` defaults to off with both limits unset.
+    complete. ``breaker`` defaults to off with both limits unset. A limit
+    does not turn its switch on. Stop, take-profit, hold, threshold, the
+    volume-cap multiple, and cap mode are optional and default to the locked
+    rules. The default cap is the causal expanding median.
     """
     assert_snapshot_identity(df)
+    chosen = resolve_rules(
+        rules,
+        stop=stop,
+        target=target,
+        hold=hold,
+        threshold=threshold,
+        cap_multiple=cap_multiple,
+        cap_mode=cap_mode,
+        default_cap_mode=CAP_EXPANDING,
+    )
     breaker = resolve_breaker(breaker)
-    frame = add_features(df, partial_warmup=not enforce_warmup)
+    frame = add_features(
+        df,
+        partial_warmup=not enforce_warmup,
+        threshold=chosen.threshold,
+        cap_multiple=chosen.cap_multiple,
+        cap_mode=chosen.cap_mode,
+    )
     ends = session_ends(frame["date"], frame["time"])
     blocked = blackout or set()
     trades: list[dict] = []
@@ -146,8 +206,8 @@ def run(
         if str(frame.iloc[entry_idx]["date"]) != day:
             i += 1
             continue
-        stop_exit = walk_exit(frame, entry_idx, side, day, "stop", STOP, TARGET, HOLD_BARS)
-        close_exit = walk_exit(frame, entry_idx, side, day, "close", STOP, TARGET, HOLD_BARS)
+        stop_exit = walk_exit(frame, entry_idx, side, day, "stop", chosen.stop, chosen.target, chosen.hold)
+        close_exit = walk_exit(frame, entry_idx, side, day, "close", chosen.stop, chosen.target, chosen.hold)
         if stop_exit is None or close_exit is None:
             i += 1
             continue
@@ -181,3 +241,42 @@ def run(
         done[day] = done.get(day, 0) + 1
         i = max(exit_idx, close_idx) + 1
     return pd.DataFrame(trades)
+
+
+def rerun_cap_modes(
+    df: pd.DataFrame,
+    blackout: set[str] | None = None,
+    cost_per_side: float = COST_PER_SIDE,
+    *,
+    enforce_warmup: bool = True,
+    breaker: CircuitBreaker | None = None,
+    rules: RuleParams | None = None,
+    stop: float | None = None,
+    target: float | None = None,
+    hold: int | None = None,
+    threshold: float | None = None,
+    cap_multiple: float | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Rerun the corrected loop on the same bars under both cap modes.
+
+    ``expanding`` is the causal default of this engine. ``same_session`` is
+    the official full-session median. Neither call replaces the locked
+    56-trade book.
+    """
+    books: dict[str, pd.DataFrame] = {}
+    for mode in CAP_MODES:
+        books[mode] = run(
+            df,
+            blackout,
+            cost_per_side,
+            enforce_warmup=enforce_warmup,
+            breaker=breaker,
+            rules=rules,
+            stop=stop,
+            target=target,
+            hold=hold,
+            threshold=threshold,
+            cap_multiple=cap_multiple,
+            cap_mode=mode,
+        )
+    return books
