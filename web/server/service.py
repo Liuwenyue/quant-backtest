@@ -34,7 +34,8 @@ from engine.constants import (
 )
 from engine.costs import commission_grid, net_of_commission
 from engine.data import load_bars, load_trades, trade_summary
-from engine.evaluate import by_regime, chronological_split
+from engine.diagnostics import cap_diagnostics, old_loop_with_cap
+from engine.evaluate import buy_and_hold, by_regime, chronological_split
 from engine.legacy import run_close_stops
 
 BARS_FILE = "NVDA_v3_clean_bars.csv"
@@ -124,7 +125,19 @@ def _dates(name: str) -> list[str]:
     return sorted(ORIGINAL_BLACKOUT)
 
 
-def _call_corrected(name: str) -> str:
+def _warmup_flag(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    if value in (1, "1", "true", "True"):
+        return True
+    if value in (0, "0", "false", "False"):
+        return False
+    raise ValueError("enforce_warmup must be a boolean")
+
+
+def _call_corrected(name: str, enforce_warmup: bool = True) -> str:
     block = {
         "none": "None",
         "session": "set(engine.constants.SESSION_BLACKOUT)",
@@ -133,7 +146,8 @@ def _call_corrected(name: str) -> str:
     return (
         "engine.backtest.run(engine.data.load_bars("
         f"'{BARS_FILE}'), blackout={block}, "
-        "cost_per_side=engine.constants.COST_PER_SIDE)"
+        "cost_per_side=engine.constants.COST_PER_SIDE, "
+        f"enforce_warmup={enforce_warmup})"
     )
 
 
@@ -171,14 +185,15 @@ def _legacy_frame(name: str) -> pd.DataFrame:
         return _CACHE[key]
 
 
-def _corrected_frame(name: str) -> pd.DataFrame:
+def _corrected_frame(name: str, enforce_warmup: bool = True) -> pd.DataFrame:
     with _LOCK:
-        key = f"corrected:{name}"
+        key = f"corrected:{name}:{int(bool(enforce_warmup))}"
         if key not in _CACHE:
             _CACHE[key] = run(
                 _bars_frame(),
                 blackout=blackout_set(name),
                 cost_per_side=COST_PER_SIDE,
+                enforce_warmup=bool(enforce_warmup),
             )
         return _CACHE[key]
 
@@ -305,6 +320,7 @@ def _sample_payload(bars: pd.DataFrame) -> dict:
     last = bars.iloc[-1]
     first_close = float(first["close"])
     last_close = float(last["close"])
+    held = buy_and_hold(bars) * 100.0
     dates = list(dict.fromkeys(bars["date"].astype(str).tolist()))
     return {
         "bars_file": BARS_FILE,
@@ -315,11 +331,12 @@ def _sample_payload(bars: pd.DataFrame) -> dict:
         "sessions": len(dates),
         "session_dates": dates,
         "bars": int(len(bars)),
+        "first_open": round(float(first["open"]), 6),
         "first_close": round(first_close, 6),
         "last_close": round(last_close, 6),
-        "buy_hold_pct": round((last_close / first_close - 1.0) * 100.0, 4),
-        "buy_hold_2dp": round((last_close / first_close - 1.0) * 100.0, 2),
-        "buy_hold_definition": "first_printed_close_to_last_printed_close",
+        "buy_hold_pct": round(held, 4),
+        "buy_hold_2dp": round(held, 2),
+        "buy_hold_definition": "engine.evaluate.buy_and_hold",
     }
 
 
@@ -387,8 +404,8 @@ def _official_payload(name: str) -> dict:
     }
 
 
-def _corrected_payload(name: str) -> dict:
-    frame = _corrected_frame(name)
+def _corrected_payload(name: str, enforce_warmup: bool = True) -> dict:
+    frame = _corrected_frame(name, enforce_warmup)
     dates = [str(value) for value in frame["date"]]
     times = [str(value) for value in frame["signal_time"]]
     stop_gross = [float(value) for value in frame["gross_stop"]]
@@ -453,7 +470,9 @@ def _corrected_payload(name: str) -> dict:
         "blackout": name,
         "blackout_dates": _dates(name),
         "source": "engine.backtest.run",
-        "call": _call_corrected(name),
+        "call": _call_corrected(name, enforce_warmup),
+        "enforce_warmup": bool(enforce_warmup),
+        "breaker": "off",
         "cost_per_side": COST_PER_SIDE,
         "borrow_annual": BORROW_ANNUAL,
         "trades_independent_of_fee": True,
@@ -687,6 +706,11 @@ def archive_detail(book_id: str) -> dict:
         summary["kline_entry_matches"] = int(sum(1 for mark in alignments if mark["entry_match"]))
         summary["kline_entry_misses"] = int(len(alignments) - summary["kline_entry_matches"])
         summary["bars_drawn"] = False
+        replay = _aaoi_replay()
+        replay_net = float(replay["net_pct"].sum())
+        summary["engine_replay_trades"] = int(len(replay))
+        summary["engine_replay_net_pct"] = float(f"{replay_net:.3f}")
+        summary["engine_replay_source"] = "engine.diagnostics.old_loop_with_cap"
     else:
         raw = load_bars(book["bars"])
         dicts = _bar_dicts(raw)
@@ -746,37 +770,77 @@ def archive_detail(book_id: str) -> dict:
     }
 
 
+def _aaoi_replay() -> pd.DataFrame:
+    """Engine replay of the bundled AAOI bars. It does not reproduce the trade file."""
+    with _LOCK:
+        if "aaoi_replay" not in _CACHE:
+            bars = load_bars("AAOI_1m_bars.csv")
+            _CACHE["aaoi_replay"] = old_loop_with_cap(bars, bars["volume"])
+        return _CACHE["aaoi_replay"]
+
+
+def cap_variant_books() -> list[dict]:
+    """Old-loop cap variants. None of these is the official account."""
+    with _LOCK:
+        if "cap_variants" in _CACHE:
+            return _CACHE["cap_variants"]
+        raw = load_bars("NVDA_v2_expanded_bars.csv")
+        diag = cap_diagnostics(raw)
+        books = []
+        for name in ("fullday", "expanding", "prior_day", "uncapped"):
+            frame = diag[name]
+            summary = _summarize(
+                [float(value) for value in frame["net_pct"]],
+                [float(value) for value in frame["gross_pct"]],
+            )
+            books.append(
+                {
+                    "id": name,
+                    "official": False,
+                    "role": "diagnostic",
+                    "source": "engine.diagnostics.cap_diagnostics",
+                    "bars_file": "NVDA_v2_expanded_bars.csv",
+                    "trades": summary["trades"],
+                    "wins": summary["wins"],
+                    "win_rate": summary["win_rate"],
+                    "gross_pct": summary["gross_pct"],
+                    "net_pct": summary["net_pct"],
+                    "net_pct_2dp": summary["net_pct_2dp"],
+                }
+            )
+        _CACHE["cap_variants"] = books
+        return books
+
+
 def _gaps() -> list[dict]:
     return [
         {
             "id": "frozen-rules",
             "en": (
-                "engine.backtest.run accepts only the bar frame, blackout, and cost_per_side. "
-                "STOP, TARGET, HOLD_BARS, THRESH_FLOOR, ATR_MULTIPLE, VOLUME_MULTIPLE, and "
-                "MAX_COMPLETED_TRADES_PER_DAY are imported inside the engine and are not arguments. "
-                "This workbench does not change them. A future run API could accept those keywords "
-                "and return stop_level, target_level, and the cap mode on each trade."
+                "engine.backtest.run accepts the bar frame, blackout, cost_per_side, enforce_warmup, "
+                "and an optional CircuitBreaker. STOP, TARGET, HOLD_BARS, THRESH_FLOOR, ATR_MULTIPLE, "
+                "VOLUME_MULTIPLE, and MAX_COMPLETED_TRADES_PER_DAY are still imports, not arguments. "
+                "This workbench wires enforce_warmup and leaves the breaker off: the engine has no "
+                "precommitted limit, and this page does not fill one in from the sample."
             ),
             "zh": (
-                "engine.backtest.run 目前只接受 K 线、blackout 和 cost_per_side。"
-                "止损、止盈、持有根数、阈值下限、ATR 倍数、量倍数、每日笔数上限都在引擎内部引入，不是参数。"
-                "本工作台不会改它们。之后若增加 run API，希望能接收这些关键字，并在每笔交易上返回 stop_level、target_level 和封顶方式。"
+                "engine.backtest.run 接受 K 线、blackout、cost_per_side、enforce_warmup，以及可选的 CircuitBreaker。"
+                "止损、止盈、持有根数、阈值下限、ATR 倍数、量倍数、每日笔数上限仍然是内部常量，不是参数。"
+                "本工作台接上了 enforce_warmup，熔断保持关闭：引擎没有事先写定的阈值，本页也不会用这份样本去填一个。"
             ),
         },
         {
             "id": "cap-ab",
             "en": (
-                "No entry point reruns the same fills under the full-day median cap and the causal cap. "
-                "engine.legacy.run_close_stops replays stored columns. engine.backtest.run always builds "
-                "the causal cap and stop-or-gap fills. The volume panel shows vol_raw, vol_lookahead, and "
-                "vol_causal from engine.backtest.add_features. The gap between the 56-trade legacy book "
-                "and the 55-trade corrected book is not a cap experiment."
+                "engine.diagnostics.cap_diagnostics reruns the old close-stop loop under four volume caps "
+                "on NVDA_v2_expanded_bars.csv. Those rows are on this page and are not the official account. "
+                "engine.backtest.run still has no cap argument; its book is a different fill. "
+                "The volume chart is vol_raw, vol_lookahead, and vol_causal from add_features."
             ),
             "zh": (
-                "没有入口能在同一套成交假设下分别用全日中位数封顶和因果封顶各跑一遍。"
-                "engine.legacy.run_close_stops 重放文件里已经存好的列。engine.backtest.run 总是使用因果封顶和止损或跳空成交。"
-                "成交量面板只展示 engine.backtest.add_features 的 vol_raw、vol_lookahead、vol_causal。"
-                "56 笔旧账和 55 笔修正引擎之间的差额不是一次封顶对照实验。"
+                "engine.diagnostics.cap_diagnostics 会在 NVDA_v2_expanded_bars.csv 上用四种成交量封顶重放旧的收盘价止损循环。"
+                "这些行显示在本页，不是正式账户。engine.backtest.run 仍然没有封顶参数，它的账是另一套成交。"
+                "成交量图仍是 add_features 的 vol_raw、vol_lookahead、vol_causal。"
             ),
         },
         {
@@ -794,24 +858,13 @@ def _gaps() -> list[dict]:
         {
             "id": "aaoi-v2",
             "en": (
-                "No entry point replays AAOI_v2_trades.csv from the bundled K-line files. "
-                "The workbench only calls engine.data.trade_summary on that file."
+                "engine.diagnostics.old_loop_with_cap replays the bundled AAOI bars and does not "
+                "reproduce AAOI_v2_trades.csv. The file total and that replay are both shown. "
+                "They are not the same book."
             ),
             "zh": (
-                "没有入口能用仓库里的 K 线重放 AAOI_v2_trades.csv。"
-                "工作台只对该文件调用 engine.data.trade_summary。"
-            ),
-        },
-        {
-            "id": "buy-hold",
-            "en": (
-                "The engine has no sample buy-and-hold function. The figure is the last printed close "
-                "divided by the first printed close, minus one, on the frame from engine.data.load_bars. "
-                "It is a price change of that file, not a strategy result."
-            ),
-            "zh": (
-                "引擎没有样本买入持有函数。页面上的买入持有是 engine.data.load_bars 读到的最后一根收盘价除以第一根收盘价再减一。"
-                "它是该文件的价格变化，不是策略结果。"
+                "engine.diagnostics.old_loop_with_cap 会重放随包的 AAOI K 线，但复现不了 AAOI_v2_trades.csv。"
+                "文件合计和这次重放都会显示。它们不是同一本账。"
             ),
         },
         {
@@ -840,17 +893,19 @@ def workspace() -> dict:
             "blackouts": {name: _dates(name) for name in BLACKOUTS},
         },
         "official": [_official_payload("none"), _official_payload("handover")],
-        "diagnostic": _corrected_payload("none"),
+        "diagnostic": _corrected_payload("none", True),
+        "cap_variants": cap_variant_books(),
         "caps": _cap_summary(),
         "archive": archive_index(),
         "gaps": _gaps(),
     }
 
 
-def run_payload(blackout: str) -> dict:
+def run_payload(blackout: str, enforce_warmup: bool = True) -> dict:
     if blackout not in BLACKOUTS:
         raise ValueError(f"blackout must be one of {BLACKOUTS}")
-    payload = _corrected_payload(blackout)
+    warmup = _warmup_flag(enforce_warmup)
+    payload = _corrected_payload(blackout, warmup)
     payload["sample"] = _sample_payload(_bars_frame())
     return payload
 
@@ -869,10 +924,11 @@ def export_csv(spec: dict) -> tuple[str, str]:
         name = spec.get("blackout", "none")
         if name not in BLACKOUTS:
             raise ValueError(f"blackout must be one of {BLACKOUTS}")
-        frame = _corrected_frame(name)
+        warmup = _warmup_flag(spec.get("enforce_warmup", True))
+        frame = _corrected_frame(name, warmup)
         filename = f"NOT-OFFICIAL-corrected-{name}.csv"
         if layout == "table":
-            payload = _corrected_payload(name)
+            payload = _corrected_payload(name, warmup)
             table = pd.DataFrame(payload["trades"])
             return filename.replace(".csv", "-table.csv"), table.to_csv(index=False)
         return filename, frame.to_csv(index=False)

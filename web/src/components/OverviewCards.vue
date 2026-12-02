@@ -53,7 +53,7 @@ const { t } = useI18n();
       <div class="metric">
         <span>{{ t("sample.buyHold") }}</span>
         <strong :class="tone(model.buyHold2)">{{ fmtPct(model.buyHold2, 2) }}</strong>
-        <em>{{ fmtNum(model.firstClose, 2) }} → {{ fmtNum(model.lastClose, 2) }}</em>
+        <em>{{ fmtNum(model.firstOpen, 2) }} → {{ fmtNum(model.lastClose, 2) }}</em>
       </div>
     </div>
     <p class="note">{{ t("overview.note") }} {{ t("overview.winNote") }} {{ t("sample.buyHoldNote") }}</p>

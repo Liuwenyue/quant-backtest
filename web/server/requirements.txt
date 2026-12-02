@@ -1,4 +1,6 @@
 # Runtime for the local adapter in web/server.
 # The adapter imports the repository engine package. It does not vendor a second backtest.
+# exchange_calendars is pinned to the version engine.calendar requires.
 pandas>=2.2
 numpy>=1.26
+exchange_calendars==4.13.1
