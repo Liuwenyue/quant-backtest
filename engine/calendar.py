@@ -1,0 +1,45 @@
+"""NYSE session closes from a pinned exchange_calendars build.
+
+Early closes and holidays are read from that calendar. They are not inferred
+from the last bar present in a file, so a truncated series cannot move the
+signal window. pandas_market_calendars is not imported; it delegates to this
+library, and the pin below is the calendar the engine actually calls.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+PINNED_EXCHANGE_CALENDARS = "4.13.1"
+NYSE_CALENDAR = "XNYS"
+
+_CALENDAR = None
+
+
+def nyse():
+    """Return the pinned XNYS calendar. A different installed version raises."""
+    global _CALENDAR
+    import exchange_calendars as xcals
+
+    if xcals.__version__ != PINNED_EXCHANGE_CALENDARS:
+        raise RuntimeError(
+            f"exchange_calendars {xcals.__version__} is installed; "
+            f"this engine pins {PINNED_EXCHANGE_CALENDARS}"
+        )
+    if _CALENDAR is None:
+        _CALENDAR = xcals.get_calendar(NYSE_CALENDAR)
+    return _CALENDAR
+
+
+def is_session(day: str) -> bool:
+    return bool(nyse().is_session(pd.Timestamp(day)))
+
+
+def session_close_hhmm(day: str) -> str | None:
+    """Official close in America/New_York, or None when the date is not a session."""
+    cal = nyse()
+    ts = pd.Timestamp(day)
+    if not cal.is_session(ts):
+        return None
+    close = cal.session_close(ts).tz_convert("America/New_York")
+    return f"{close.hour:02d}:{close.minute:02d}"

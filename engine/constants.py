@@ -46,6 +46,19 @@ REGIME_UP = 0.01
 REGIME_DOWN = -0.01
 TRAIN_SESSIONS = 10
 
+# Truncation residuals must be exactly 0. engine/lookahead.py documents the
+# only exception: the isolated-spike bar when the cut removes its confirming
+# close. This is not an economic tolerance band.
+LOOKAHEAD_ATOL = 0.0
+
+# Slippage and spread stress, fixed before any result on this sample is read.
+# The tick is the Reg NMS increment for prices at or above $1, not a fit to
+# these bars. Tick tiers move the entry and the exit against the position.
+# Spread tiers charge half the spread against the position on each fill.
+TICK_SIZE = 0.01
+STRESS_TICKS = (0, 1, 2)
+STRESS_SPREADS = (0.01, 0.05)
+
 # Historical blackout written down before the clean rerun (HANDOVER.md).
 # 2026-11-17 is NVDA earnings after the close. Keeping it here reproduces
 # the bundled blackout file. It does not by itself remove that regular session

@@ -25,11 +25,30 @@ def in_signal_window(bar_time: str, end: str, start: str = SIGNAL_START) -> bool
     return start <= bar_time <= end
 
 
-def session_ends(dates, times) -> dict[str, str]:
-    last: dict[str, str] = {}
-    for day, bar_time in zip(dates, times):
-        day = str(day)
-        bar_time = str(bar_time)
-        if day not in last or bar_time > last[day]:
-            last[day] = bar_time
-    return {day: signal_end(bar) for day, bar in last.items()}
+def signal_end_for_day(day: str) -> str | None:
+    """Signal-window end from the pinned NYSE close, or None on a closed day.
+
+    A regular 16:00 close keeps 15:30. An early close ends 30 minutes before
+    the official close. The last bar in a file is not an input.
+    """
+    from engine.calendar import session_close_hhmm
+
+    close = session_close_hhmm(day)
+    if close is None:
+        return None
+    return signal_end(close)
+
+
+def session_ends(dates, times=None) -> dict[str, str]:
+    """Map each date to its signal-window end.
+
+    ``times`` is accepted and ignored. Inferring the close from the last
+    observed bar would treat a truncated series as an early close.
+    A holiday maps to 00:00, which lets no bar through.
+    """
+    del times
+    out: dict[str, str] = {}
+    for day in dict.fromkeys(str(value) for value in dates):
+        end = signal_end_for_day(day)
+        out[day] = end if end is not None else "00:00"
+    return out

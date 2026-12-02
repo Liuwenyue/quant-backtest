@@ -7,6 +7,8 @@ only volume from the session open through the current bar.
 
 from __future__ import annotations
 
+import bisect
+
 import numpy as np
 import pandas as pd
 
@@ -14,12 +16,21 @@ from engine.constants import CAP_MULTIPLE, SPIKE_JUMP, SPIKE_REVERT_FRACTION, SP
 
 
 def expanding_median(values: np.ndarray) -> np.ndarray:
-    """Median of values[: i + 1] for each i. Includes the current observation."""
+    """Median of values[: i + 1] for each i. Includes the current observation.
+
+    The running buffer is kept sorted. Even counts use the average of the two
+    middle values, which is numpy's median. The values match that definition
+    on the bundled bar files.
+    """
     out = np.empty(len(values), dtype=float)
     buf: list[float] = []
     for i, value in enumerate(values):
-        buf.append(float(value))
-        out[i] = float(np.median(buf))
+        bisect.insort(buf, float(value))
+        mid = (i + 1) // 2
+        if (i + 1) % 2:
+            out[i] = buf[mid]
+        else:
+            out[i] = (buf[mid - 1] + buf[mid]) / 2.0
     return out
 
 
@@ -123,6 +134,10 @@ def prepare_prices(df: pd.DataFrame) -> pd.DataFrame:
     because the bad print in the bundled example is the high and the close.
     """
     assert_single_feed(df)
+    from engine.snapshot import SNAPSHOT_COLUMNS, assert_snapshot_identity
+
+    if all(column in df.columns for column in SNAPSHOT_COLUMNS):
+        assert_snapshot_identity(df)
     out = df.copy()
     out["date"] = out["date"].astype(str)
     out["isolated_spike"] = flag_revert_spikes(out)

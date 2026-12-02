@@ -52,7 +52,7 @@ The mechanics that were not causal are:
 - Volume is capped at 5× the expanding median through the current bar. The stored `vol_cap` column is 5× the whole session's median, and 39 of the 56 official signals fall in 10:00–10:59 ET, before that median exists. Tests show the morning cap moves when the afternoon is included, and that the expanding cap does not.
 - The 2026-11-10 13:00 bar (about +6.5% on ordinary volume, given back on the next bar) is isolated. Indicators and stops use the prior close for that bar's high, low, and close. The raw print stays in the CSV.
 - A signal uses a finished bar and the entry is the next bar's open. The stop is checked on the entry bar. A touch is the low or the high. An adverse gap fills at the open, which can be worse than the stop. The same path is also filled at the close. On this sample the worst close-fill is about −1.14%, past the −0.56% that a 0.50% stop plus 0.03% each way would suggest. The bundled v2 files already showed official closes worse than −0.56% (NVDA −1.053%, AAOI −2.027%).
-- 2026-11-27 ends at 13:00 ET. The signal window ends at 12:30 that day, not 15:30.
+- Early closes and holidays come from pinned `exchange_calendars` 4.13.1 (`XNYS`), not from the last bar in the file. 2026-11-27 closes at 13:00 ET, so the signal window ends at 12:30. 2026-11-26 is closed. 2026-12-24 is the other early close in that calendar (13:00 ET).
 - One-way commission is reported at 0.03%, 0.05%, and 0.10%. AAOI borrow is not in any net this round. No borrow rate is stored or estimated. `borrow_annual` stays at 0 and is not applied to PnL; it is wired in only after a rate is precommitted. A non-zero value is rejected.
 
 On this one sample, with a causal cap, isolated spike, and stop-or-gap fills together, the no-blackout book is 55 trades and the sum of per-trade nets is about **+3.19%** at 0.03% per side, **+0.99%** at 0.05%, and **−4.51%** at 0.10%. The close-fill sum is about +3.32%. That combined path is not the +2.25% cap-only diagnostic, and it is not a new baseline. The sign is not stable across the commission grid. That is a statement about costs, not a claim of an edge. The locked cost table on the original 56-trade gross is +0.034% / −2.206% / −7.806% at those three rates.
@@ -60,6 +60,18 @@ On this one sample, with a causal cap, isolated spike, and stop-or-gap fills tog
 Regime labels (session open to session close, ±1%) are applied after the session. They do not filter entries. Up, down, and range days are all in the file. A chronological split keeps the first 10 sessions as the period where the rules were already fixed and reports the later 9 sessions once. Rules are not refit on the later part. One split is not confirmation.
 
 The handover blackout (NFP, CPI, PPI, 2026-11-17, FOMC minutes, PCE) still reproduces the 38-trade file. 2026-11-17 was earnings after the close, so the corrected calendar does not drop that regular session. Dropping it remains available only as the historical control, not as a new search.
+
+## Checks and stress diagnostics
+
+These checks do not move the locked baseline (v3 clean, no blackout, 56 trades, +0.03%). The expanding-median +2.25%, the prior-day-median +0.05%, and the vectorbt prefilter are still diagnostics, not baselines. Nothing here places an order.
+
+1. **Truncated series.** ATR, VWAP, the volume SMA, and the per-bar signal are recomputed on the full sample and on prefixes cut on a dense grid. The residual is 0. The only predeclared exception is an isolated-spike bar when the cut removes the next close: that flag reads the next bar, so ATR, VWAP, and the signal on that one bar may differ. The volume SMA has no exception. The comparison is the one freqtrade's lookahead analysis makes. freqtrade is not imported; its helper is tied to a trading strategy class.
+2. **Warmup.** ATR period 14 and volume SMA period 20 are the precommitted windows. A bar can signal only after both are full (the longer window is first full at index 19). The startup table compares that guard with a partial-window pass. The partial pass is not a baseline.
+3. **Snapshot identity.** Each loaded bar file is stamped with the sha256 of its bytes, the source tape (`yahoo` for the bundled files), and the timestamp of its last bar. A run refuses mixed stamps and refuses Yahoo volume mixed with Alpaca IEX volume.
+4. **Regime report.** Buy-and-hold, up versus down sessions, long versus short, trade count, expectancy, and the standard deviation and standard error of the trade returns are printed together. A single total is not the report. The difference between the trade-return sum and buy-and-hold is not an excess return.
+5. **NYSE calendar.** See the early-close bullet above. The window does not move when later bars are dropped from the frame.
+6. **Slippage stress.** Predeclared, not fit on this sample: 0, 1, and 2 ticks adverse (tick = $0.01) and quoted spreads of $0.01 and $0.05. Half of a spread is charged against the position on the entry and half on the exit. Each tier is shown at the existing 0.03%, 0.05%, and 0.10% one-way commission, on both the stop fill and the close fill. Every figure is a stress diagnostic. The prettiest tier is not a new baseline.
+7. **Circuit breakers.** Daily-loss and consecutive-stop switches exist and default to off. No precommitted threshold exists, so `daily_loss_limit` and `consecutive_stop_limit` stay unset. Turning a switch on without its limit raises. A limit does not turn its switch on. The numbers are not taken from this sample.
 
 ## Data
 

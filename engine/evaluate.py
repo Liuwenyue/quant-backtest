@@ -58,3 +58,87 @@ def chronological_split(df: pd.DataFrame, trades: pd.DataFrame, net_col: str = "
         "train_net": _sum(train_set),
         "test_net": _sum(test_set),
     }
+
+
+def trade_uncertainty(net: pd.Series) -> dict:
+    """Dispersion of this sample's trade returns. Not a forecast interval."""
+    n = int(len(net))
+    if n == 0:
+        return {"trades": 0, "expectancy": float("nan"), "std": float("nan"), "se": float("nan")}
+    mean = float(net.mean())
+    if n < 2:
+        return {"trades": n, "expectancy": mean, "std": float("nan"), "se": float("nan")}
+    std = float(net.std(ddof=1))
+    se = std / (n ** 0.5)
+    return {"trades": n, "expectancy": mean, "std": std, "se": se}
+
+
+def buy_and_hold(df: pd.DataFrame) -> float:
+    """First bar's open to last bar's close. One holding period, not a trade sum."""
+    return float(df["close"].iloc[-1] / df["open"].iloc[0] - 1.0)
+
+
+def describe_performance(df: pd.DataFrame, trades: pd.DataFrame, net_col: str = "net_stop") -> dict:
+    """Buy-and-hold, up versus down, long versus short, count, expectancy, dispersion.
+
+    ``trade_sum_minus_buy_and_hold`` subtracts one holding-period return from a
+    sum of per-trade simple returns. It is not an excess return and it is not
+    a baseline. vectorbt's portfolio stats are not used here; those helpers
+    price the handwritten close-stop book in ``engine/orders.py``, which is a
+    different trade list.
+    """
+    sessions = session_returns(df)
+    labels = sessions.map(regime_label)
+    regime_rows = []
+    for name in ("up", "down", "range"):
+        part = sessions[labels == name]
+        if trades.empty:
+            net = pd.Series(dtype=float)
+        else:
+            net = trades.loc[trades["date"].astype(str).isin(part.index.astype(str)), net_col]
+        stats = trade_uncertainty(net)
+        regime_rows.append(
+            {
+                "regime": name,
+                "sessions": int(len(part)),
+                "session_return_sum": float(part.sum()) if len(part) else 0.0,
+                "trades": stats["trades"],
+                "expectancy": stats["expectancy"],
+                "trade_net_sum": float(net.sum()) if len(net) else 0.0,
+                "std": stats["std"],
+                "se": stats["se"],
+            }
+        )
+    side_rows = []
+    for side in ("long", "short"):
+        if trades.empty:
+            net = pd.Series(dtype=float)
+        else:
+            net = trades.loc[trades["side"] == side, net_col]
+        stats = trade_uncertainty(net)
+        side_rows.append(
+            {
+                "side": side,
+                "trades": stats["trades"],
+                "expectancy": stats["expectancy"],
+                "trade_net_sum": float(net.sum()) if len(net) else 0.0,
+                "std": stats["std"],
+                "se": stats["se"],
+            }
+        )
+    overall_net = trades[net_col] if len(trades) else pd.Series(dtype=float)
+    trade_sum = float(overall_net.sum()) if len(overall_net) else 0.0
+    held = buy_and_hold(df)
+    return {
+        "buy_and_hold": held,
+        "sum_of_session_returns": float(sessions.sum()),
+        "trade_net_sum": trade_sum,
+        "trade_sum_minus_buy_and_hold": trade_sum - held,
+        "difference_note": (
+            "trade_sum_minus_buy_and_hold subtracts one holding-period return "
+            "from a sum of per-trade returns. It is not an excess return and not a baseline."
+        ),
+        "overall": trade_uncertainty(overall_net),
+        "by_regime": pd.DataFrame(regime_rows),
+        "by_side": pd.DataFrame(side_rows),
+    }
