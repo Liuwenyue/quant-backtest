@@ -10,6 +10,8 @@
 
 这是一份关于概率和风险的教学回测，不是投资建议，这里也不会下单。
 
+后续工作的设计说明在 [docs/OPTIMIZATION_PLAN.zh.md](docs/OPTIMIZATION_PLAN.zh.md)（[English](docs/OPTIMIZATION_PLAN.md)）。
+
 ## 怎么跑
 
 ```bash
