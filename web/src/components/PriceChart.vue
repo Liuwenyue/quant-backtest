@@ -37,7 +37,8 @@ function draw() {
   }
   const times = rows.map((bar) => bar[1]);
   const candles = rows.map((bar) => [bar[2], bar[5], bar[4], bar[3]]);
-  const vwapIndex = props.vwap === "causal" ? 7 : props.vwap === "stored" ? 6 : null;
+  const vwapColumns = { stored: 6, causal: 7, same_session: 8, expanding_legacy: 9 };
+  const vwapIndex = Object.prototype.hasOwnProperty.call(vwapColumns, props.vwap) ? vwapColumns[props.vwap] : null;
   const vwap = vwapIndex == null ? [] : rows.map((bar) => bar[vwapIndex]);
   const dayTrades = props.trades.filter((trade) => trade.date === props.day);
   const longEntries = [];

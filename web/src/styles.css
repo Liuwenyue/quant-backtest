@@ -98,7 +98,14 @@ h3 { margin: 0 0 8px; font-size: 18px; }
 .lang button { background: transparent; color: var(--ivory); border-radius: 0; }
 .lang button.on { background: var(--ivory); color: var(--header); }
 
-.page { width: min(1180px, calc(100% - 32px)); margin: 20px auto; display: grid; gap: 16px; }
+.page {
+  width: min(1180px, calc(100% - 32px));
+  max-width: 100%;
+  min-width: 0;
+  margin: 20px auto;
+  display: grid;
+  gap: 16px;
+}
 
 .card {
   background: var(--card);
@@ -106,6 +113,8 @@ h3 { margin: 0 0 8px; font-size: 18px; }
   border-radius: 8px;
   padding: 16px 18px;
   box-shadow: var(--shadow);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card.official { border-top: 4px solid var(--green); }
@@ -124,7 +133,7 @@ h3 { margin: 0 0 8px; font-size: 18px; }
 .badge.no { background: var(--amber-soft); color: var(--amber); }
 .badge.bad { background: #f8e8e4; color: var(--red); }
 
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 10px; min-width: 0; }
 .metric { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: #fff; }
 .metric span { display: block; color: var(--muted); font-size: 12px; }
 .metric strong { display: block; margin-top: 4px; font-size: 22px; font-variant-numeric: tabular-nums; }
@@ -134,9 +143,23 @@ h3 { margin: 0 0 8px; font-size: 18px; }
 .neg { color: var(--red); }
 
 .note, .call { color: var(--muted); font-size: 14px; line-height: 1.5; }
+.note.neg { color: var(--red); }
 .call { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 
-.toolbar { align-items: end; }
+.toolbar { align-items: end; min-width: 0; max-width: 100%; }
+.rule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 10px;
+  margin: 12px 0;
+  align-items: start;
+  min-width: 0;
+  max-width: 100%;
+}
+.rule-grid label { align-content: start; min-width: 0; }
+.rule-grid input { width: 100%; max-width: 100%; height: auto; }
+.rule-grid .note { margin: 0; }
+h3.section-gap { margin-top: 18px; }
 label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
 select, input[type="text"], input[type="number"] {
   background: #fff;
@@ -150,7 +173,7 @@ select, input[type="text"], input[type="number"] {
 .chart { width: 100%; height: 460px; }
 .chart.short { height: 280px; }
 
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; max-width: 100%; min-width: 0; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child, th.left, td.left { text-align: left; }
@@ -183,4 +206,7 @@ summary { cursor: pointer; font-weight: 600; }
   h1 { font-size: 26px; }
   .page { width: min(100% - 20px, 1180px); }
   .metric strong { font-size: 18px; }
+  .top { padding: 16px 14px 14px; }
+  .card { padding: 14px 12px; }
+  .chart { height: 320px; }
 }

@@ -121,13 +121,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_json()
             if parsed.path == "/api/run":
-                self._json(
-                    200,
-                    service.run_payload(
-                        str(body.get("blackout", "none")),
-                        body.get("enforce_warmup", True),
-                    ),
-                )
+                self._json(200, service.run_request(body))
                 return
             if parsed.path == "/api/export":
                 filename, text = service.export_csv(body)
