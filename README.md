@@ -1,8 +1,12 @@
-[中文](README.zh.md)
+<p>
+  <a href="README.md"><kbd><strong>English</strong></kbd></a>
+  &nbsp;
+  <a href="README.zh.md"><kbd>中文</kbd></a>
+</p>
 
 # Minute-bar momentum backtest (educational)
 
-This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and checks whether the old result still stands once the data cleaning and the fills are causal. The sums below are sums of per-trade simple returns on one historical sample. They are not an account curve, not a trading signal, and not a forecast. Nothing here places an order.
+This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and checks whether the old result still stands once the data cleaning and the fills are causal. The sums below are sums of per-trade simple returns on one historical sample. They are not an account curve, not a trading signal, and not a forecast. This is an educational backtest about probability and risk. It is not investment advice, and nothing here places an order.
 
 ## Run
 
@@ -45,7 +49,7 @@ The mechanics that were not causal are:
 - The 2026-11-10 13:00 bar (about +6.5% on ordinary volume, given back on the next bar) is isolated. Indicators and stops use the prior close for that bar's high, low, and close. The raw print stays in the CSV.
 - A signal uses a finished bar and the entry is the next bar's open. The stop is checked on the entry bar. A touch is the low or the high. An adverse gap fills at the open, which can be worse than the stop. The same path is also filled at the close. On this sample the worst close-fill is about −1.14%, past the −0.56% that a 0.50% stop plus 0.03% each way would suggest. The bundled v2 files already showed official closes worse than −0.56% (NVDA −1.053%, AAOI −2.027%).
 - 2026-11-27 ends at 13:00 ET. The signal window ends at 12:30 that day, not 15:30.
-- One-way commission is reported at 0.03%, 0.05%, and 0.10%. Borrow is not in the net. The parameter exists and rejects any non-zero rate.
+- One-way commission is reported at 0.03%, 0.05%, and 0.10%. AAOI borrow is not in any net this round. No borrow rate is stored or estimated. `borrow_annual` stays at 0 and is not applied to PnL; it is wired in only after a rate is precommitted. A non-zero value is rejected.
 
 On this one sample, with a causal cap, isolated spike, and stop-or-gap fills together, the no-blackout book is 55 trades and the sum of per-trade nets is about **+3.19%** at 0.03% per side, **+0.99%** at 0.05%, and **−4.51%** at 0.10%. The close-fill sum is about +3.32%. That combined path is not the +2.25% cap-only diagnostic, and it is not a new baseline. The sign is not stable across the commission grid. That is a statement about costs, not a claim of an edge. The locked cost table on the original 56-trade gross is +0.034% / −2.206% / −7.806% at those three rates.
 
