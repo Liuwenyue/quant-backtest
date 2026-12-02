@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from engine.backtest import run
+from engine.breaker import CircuitBreaker
+from engine.calendar import PINNED_EXCHANGE_CALENDARS, is_session, session_close_hhmm
 from engine.constants import COST_GRID, ORIGINAL_BLACKOUT, SESSION_BLACKOUT
 from engine.costs import sensitivity_from_gross_percent
 from engine.data import (
@@ -13,7 +15,11 @@ from engine.data import (
     trade_summary,
 )
 from engine.diagnostics import cap_diagnostics
-from engine.evaluate import by_regime, chronological_split
+from engine.evaluate import by_regime, chronological_split, describe_performance
+from engine.lookahead import assert_no_lookahead, grid_positions, lookahead_report
+from engine.session import signal_end_for_day
+from engine.stress import stress_table
+from engine.warmup import startup_comparison
 
 
 def _pct(x: float) -> str:
@@ -90,6 +96,66 @@ def main() -> None:
         f"{_pct(split['train_net'])}, held-out {split['test_trades']} trades {_pct(split['test_net'])}"
     )
     print("The vectorbt prefilter file is a different rule. Do not read it as this engine.")
+    _print_engine_checks(bars, corrected)
+
+
+def _print_engine_checks(bars, corrected) -> None:
+    """Diagnostics added with the seven checks. None of these is a new baseline."""
+    print("Checks below are diagnostics. The locked baseline remains +0.03% on 56 trades.")
+    stamp = bars.iloc[0]
+    print(
+        "Bar snapshot "
+        f"sha256={stamp['snapshot_sha256']} "
+        f"source={stamp['snapshot_source']} "
+        f"timestamp={stamp['snapshot_timestamp']}"
+    )
+    spike = bars.index[(bars["date"] == "2026-11-10") & (bars["time"].isin(["12:59", "13:00", "13:01"]))]
+    positions = sorted(set(grid_positions(bars, stride=30)).union(int(i) for i in spike))
+    look = lookahead_report(bars, positions)
+    assert_no_lookahead(look)
+    cutoffs = int(look["spike_cutoff"].sum())
+    print(
+        f"Truncation check on {len(look)} cuts: residuals are inside the predeclared "
+        f"range (exact 0, except {cutoffs} isolated-spike cutoff cut(s) where the next "
+        "close is missing). This is not a new baseline."
+    )
+    print("Startup window, with the ATR(14) and volume SMA(20) guard versus without it:")
+    print(startup_comparison(bars).to_string(index=False))
+    perf = describe_performance(bars, corrected)
+    print(
+        "Performance is not a single total. "
+        f"Buy-and-hold {_pct(perf['buy_and_hold'])}. "
+        f"Sum of session open-to-close {_pct(perf['sum_of_session_returns'])}. "
+        f"Sum of trade nets {_pct(perf['trade_net_sum'])}. "
+        f"{perf['difference_note']}"
+    )
+    print(perf["by_regime"].to_string(index=False))
+    print(perf["by_side"].to_string(index=False))
+    overall = perf["overall"]
+    print(
+        f"Trade-level dispersion: n={overall['trades']} "
+        f"expectancy={_pct(overall['expectancy'])} "
+        f"std={_pct(overall['std'])} se={_pct(overall['se'])}. "
+        "That is the spread of this sample's trades, not a forecast."
+    )
+    print(
+        f"NYSE calendar is exchange_calendars {PINNED_EXCHANGE_CALENDARS}. "
+        f"2026-11-26 session={is_session('2026-11-26')}. "
+        f"2026-11-27 close={session_close_hhmm('2026-11-27')} "
+        f"signal_end={signal_end_for_day('2026-11-27')}. "
+        f"2026-12-24 close={session_close_hhmm('2026-12-24')} "
+        f"signal_end={signal_end_for_day('2026-12-24')}."
+    )
+    print("Slippage and spread stress. Every row is a stress diagnostic, not a baseline:")
+    print(stress_table(corrected).to_string(index=False))
+    off = CircuitBreaker()
+    print(
+        "Circuit breakers default off "
+        f"(daily_loss_enabled={off.daily_loss_enabled}, daily_loss_limit={off.daily_loss_limit}, "
+        f"consecutive_stop_enabled={off.consecutive_stop_enabled}, "
+        f"consecutive_stop_limit={off.consecutive_stop_limit}). "
+        "No precommitted threshold exists, so none is filled in from this sample."
+    )
 
 
 if __name__ == "__main__":
