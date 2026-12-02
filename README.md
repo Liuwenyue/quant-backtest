@@ -10,6 +10,8 @@ This repository replays a precommitted NVDA / AAOI minute-bar momentum rule and 
 
 This is an educational backtest about probability and risk. It is not investment advice, and nothing here places an order.
 
+The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](docs/OPTIMIZATION_PLAN.md) ([简体中文](docs/OPTIMIZATION_PLAN.zh.md)).
+
 ## Run
 
 ```bash
