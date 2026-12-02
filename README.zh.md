@@ -13,7 +13,7 @@ python3 -m venv .venv
 .venv/bin/python -m engine.report
 ```
 
-`pytest` 锁住随包 CSV 的合计，也锁住修正后的引擎。`python -m engine.report` 打印同一组数字。验收脚本请把 `QUANT_NEW_ENGINE_DIR` 指到本仓库的 `engine` 目录（里面有 `backtest.py`、`fills.py`、`clean.py`、`costs.py`、`orders.py`）。没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
+`pytest` 锁住随包 CSV 的合计，也锁住修正后的引擎。`python -m engine.report` 打印同一组数字。验收脚本请把 `QUANT_NEW_ENGINE_DIR` 设为本仓库的根目录，以便 `engine.backtest` 这类导入能解析。不要指到 `engine` 包目录本身。没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
 
 ## 哪些数字可以和交接文档对照
 

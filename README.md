@@ -13,7 +13,7 @@ python3 -m venv .venv
 .venv/bin/python -m engine.report
 ```
 
-`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's `engine` directory (the package with `backtest.py`, `fills.py`, `clean.py`, `costs.py`, and `orders.py`). Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's root directory, so imports such as `engine.backtest` resolve. Do not point it at the `engine` package folder. Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
 
 ## What can be compared with the handover
 
