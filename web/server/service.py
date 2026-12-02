@@ -22,25 +22,36 @@ import math
 
 import pandas as pd
 
-from engine.backtest import add_features, run
+from engine.backtest import add_features, rerun_cap_modes as rerun_corrected_caps, run
+from engine.clean import capped_volume
 from engine.constants import (
     BORROW_ANNUAL,
+    CAP_MULTIPLE,
     COST_GRID,
     COST_PER_SIDE,
+    HOLD_BARS,
     ORIGINAL_BLACKOUT,
     SESSION_BLACKOUT,
     STOP,
     TARGET,
+    THRESH_FLOOR,
 )
 from engine.costs import commission_grid, net_of_commission
 from engine.data import load_bars, load_trades, trade_summary
 from engine.diagnostics import cap_diagnostics, old_loop_with_cap
 from engine.evaluate import buy_and_hold, by_regime, chronological_split
-from engine.legacy import run_close_stops
+from engine.legacy import close_stop_features, rerun_cap_modes as rerun_legacy_caps, run_close_stops
+from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
 
 BARS_FILE = "NVDA_v3_clean_bars.csv"
 PRICE_TOL = 0.006
 BLACKOUTS = ("none", "session", "handover")
+BOOKS = ("corrected", "legacy")
+RULE_KEYS = ("stop", "target", "hold", "threshold", "cap_mode", "cap_multiple")
+RUN_KEYS = {"blackout", "enforce_warmup", "book", *RULE_KEYS}
+EXPORT_KEYS = {"kind", "layout", "id", *RUN_KEYS}
+# The engine rejects borrow kwargs. The breaker is still not a locked limit.
+REJECTED_KEYS = frozenset({"borrow", "borrow_annual", "breaker", "circuit_breaker"})
 
 # Historical files the workbench is allowed to summarize.
 # The vectorbt prefilter file is intentionally absent.
@@ -137,29 +148,247 @@ def _warmup_flag(value) -> bool:
     raise ValueError("enforce_warmup must be a boolean")
 
 
-def _call_corrected(name: str, enforce_warmup: bool = True) -> str:
-    block = {
+def _block_text(name: str) -> str:
+    return {
         "none": "None",
         "session": "set(engine.constants.SESSION_BLACKOUT)",
         "handover": "set(engine.constants.ORIGINAL_BLACKOUT)",
     }[name]
+
+
+def _literal(value) -> str:
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, int):
+        return str(value)
+    return format(float(value), ".12g")
+
+
+def _kwarg_text(kwargs: dict) -> str:
+    parts = [
+        f"{key}={_literal(kwargs[key])}"
+        for key in ("stop", "target", "hold", "threshold", "cap_multiple", "cap_mode")
+        if key in kwargs
+    ]
+    if not parts:
+        return ""
+    return ", " + ", ".join(parts)
+
+
+def _call_corrected(name: str, enforce_warmup: bool = True, kwargs: dict | None = None) -> str:
+    block = _block_text(name)
     return (
         "engine.backtest.run(engine.data.load_bars("
         f"'{BARS_FILE}'), blackout={block}, "
         "cost_per_side=engine.constants.COST_PER_SIDE, "
-        f"enforce_warmup={enforce_warmup})"
+        f"enforce_warmup={enforce_warmup}{_kwarg_text(kwargs or {})})"
     )
 
 
-def _call_legacy(name: str) -> str:
-    block = {
-        "none": "None",
-        "session": "set(engine.constants.SESSION_BLACKOUT)",
-        "handover": "set(engine.constants.ORIGINAL_BLACKOUT)",
-    }[name]
+def _call_legacy(name: str, kwargs: dict | None = None) -> str:
+    block = _block_text(name)
     return (
         "engine.legacy.run_close_stops(engine.data.load_bars("
-        f"'{BARS_FILE}'), blackout={block})"
+        f"'{BARS_FILE}'), blackout={block}{_kwarg_text(kwargs or {})})"
+    )
+
+
+def _call_cap_rerun(book: str, name: str, enforce_warmup: bool, kwargs: dict) -> str:
+    block = _block_text(name)
+    if book == "legacy":
+        return (
+            "engine.legacy.rerun_cap_modes(engine.data.load_bars("
+            f"'{BARS_FILE}'), blackout={block}{_kwarg_text(kwargs)})"
+        )
+    return (
+        "engine.backtest.rerun_cap_modes(engine.data.load_bars("
+        f"'{BARS_FILE}'), blackout={block}, "
+        "cost_per_side=engine.constants.COST_PER_SIDE, "
+        f"enforce_warmup={enforce_warmup}{_kwarg_text(kwargs)})"
+    )
+
+
+def _same_number(left, right) -> bool:
+    return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _as_positive(name: str, value) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return number
+
+
+def _as_hold(value) -> int:
+    if isinstance(value, bool):
+        raise ValueError("hold must be a positive integer number of bars")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("hold must be a positive integer number of bars")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("hold must be a positive integer number of bars") from exc
+    if number < 1:
+        raise ValueError("hold must be a positive integer number of bars")
+    return number
+
+
+def _as_cap_mode(value) -> str:
+    mode = str(value)
+    if mode not in CAP_MODES:
+        raise ValueError(
+            f"cap_mode must be one of {CAP_MODES}; "
+            "same_session is the official full-session median and "
+            "expanding is the causal median"
+        )
+    return mode
+
+
+def _reject_keys(body: dict, allowed: set[str]) -> None:
+    rejected = [key for key in body if key in REJECTED_KEYS or "borrow" in str(key)]
+    if rejected:
+        raise ValueError(f"rejected parameters: {', '.join(sorted(rejected))}")
+    extra = sorted(set(body) - allowed)
+    if extra:
+        raise ValueError(f"rejected parameters: {', '.join(extra)}")
+
+
+def _stable(kwargs: dict) -> str:
+    parts = []
+    for key in ("stop", "target", "hold", "threshold", "cap_multiple", "cap_mode"):
+        if key not in kwargs:
+            continue
+        value = kwargs[key]
+        if isinstance(value, float):
+            parts.append(f"{key}={format(value, '.12g')}")
+        else:
+            parts.append(f"{key}={value}")
+    return ",".join(parts)
+
+
+def locked_rules() -> dict:
+    """The engine's own constants. The page does not keep a second copy."""
+    return {
+        "stop": STOP,
+        "target": TARGET,
+        "hold": HOLD_BARS,
+        "threshold": THRESH_FLOOR,
+        "cap_multiple": CAP_MULTIPLE,
+        "cap_modes": list(CAP_MODES),
+        "legacy_cap_mode": CAP_SAME_SESSION,
+        "corrected_cap_mode": CAP_EXPANDING,
+    }
+
+
+def rules_from_mapping(mapping: dict | None, *, book: str) -> dict:
+    """Turn a request into engine kwargs.
+
+    A value equal to the locked constant is omitted, so the no-argument
+    official replay stays the no-argument call. At most one field may
+    differ. ``cap_multiple`` other than the engine default is rejected.
+    The legacy default cap is ``same_session`` and is omitted so the stored
+    official columns are kept. The corrected default cap is ``expanding``.
+    """
+    if book not in BOOKS:
+        raise ValueError(f"book must be one of {BOOKS}")
+    mapping = mapping or {}
+    supplied: dict = {}
+    if mapping.get("stop") is not None:
+        supplied["stop"] = _as_positive("stop", mapping["stop"])
+    if mapping.get("target") is not None:
+        supplied["target"] = _as_positive("target", mapping["target"])
+    if mapping.get("hold") is not None:
+        supplied["hold"] = _as_hold(mapping["hold"])
+    if mapping.get("threshold") is not None:
+        supplied["threshold"] = _as_positive("threshold", mapping["threshold"])
+    if mapping.get("cap_mode") is not None:
+        supplied["cap_mode"] = _as_cap_mode(mapping["cap_mode"])
+    if mapping.get("cap_multiple") is not None:
+        sent = _as_positive("cap_multiple", mapping["cap_multiple"])
+        if not _same_number(sent, CAP_MULTIPLE):
+            raise ValueError("cap_multiple stays on the engine default; this page does not sweep it")
+
+    default_cap = CAP_EXPANDING if book == "corrected" else CAP_SAME_SESSION
+    deviations: list[str] = []
+    kwargs: dict = {}
+    chosen_stop = supplied.get("stop", STOP)
+    chosen_target = supplied.get("target", TARGET)
+    chosen_hold = supplied.get("hold", HOLD_BARS)
+    chosen_threshold = supplied.get("threshold", THRESH_FLOOR)
+    chosen_cap = supplied.get("cap_mode", default_cap)
+    if "stop" in supplied and not _same_number(chosen_stop, STOP):
+        deviations.append("stop")
+        kwargs["stop"] = chosen_stop
+    if "target" in supplied and not _same_number(chosen_target, TARGET):
+        deviations.append("target")
+        kwargs["target"] = chosen_target
+    if "hold" in supplied and chosen_hold != HOLD_BARS:
+        deviations.append("hold")
+        kwargs["hold"] = chosen_hold
+    if "threshold" in supplied and not _same_number(chosen_threshold, THRESH_FLOOR):
+        deviations.append("threshold")
+        kwargs["threshold"] = chosen_threshold
+    if chosen_cap != default_cap:
+        deviations.append("cap_mode")
+        kwargs["cap_mode"] = chosen_cap
+    if len(deviations) > 1:
+        raise ValueError(
+            "an educational rerun changes one locked parameter at a time "
+            f"({', '.join(deviations)}). The other fields stay on the engine defaults. "
+            "This page does not search the sample."
+        )
+    return {
+        "book": book,
+        "kwargs": kwargs,
+        "deviations": deviations,
+        "cap_mode": chosen_cap,
+        "stop": chosen_stop,
+        "target": chosen_target,
+        "hold": chosen_hold,
+        "threshold": chosen_threshold,
+        "cap_multiple": CAP_MULTIPLE,
+        "locked": len(deviations) == 0,
+    }
+
+
+def _public_rules(rules: dict) -> dict:
+    return {
+        "book": rules["book"],
+        "stop": rules["stop"],
+        "target": rules["target"],
+        "hold": rules["hold"],
+        "threshold": rules["threshold"],
+        "cap_multiple": rules["cap_multiple"],
+        "cap_mode": rules["cap_mode"],
+        "deviations": list(rules["deviations"]),
+        "locked": rules["locked"],
+        "defaults": locked_rules(),
+    }
+
+
+def _numeric_kwargs(rules: dict) -> dict:
+    return {key: value for key, value in rules["kwargs"].items() if key != "cap_mode"}
+
+
+def _legacy_is_official(name: str, rules: dict) -> bool:
+    """The locked close-stop books are no-blackout and the handover calendar.
+
+    Expanding, the corrected engine, the session calendar, and any changed
+    stop, target, hold, or threshold are not those books.
+    """
+    numeric = [item for item in rules["deviations"] if item != "cap_mode"]
+    return (
+        rules["book"] == "legacy"
+        and not numeric
+        and rules["cap_mode"] == CAP_SAME_SESSION
+        and name in ("none", "handover")
     )
 
 
@@ -177,24 +406,49 @@ def _features() -> pd.DataFrame:
         return _CACHE["features"]
 
 
-def _legacy_frame(name: str) -> pd.DataFrame:
+def _legacy_frame(name: str, rules: dict | None = None) -> pd.DataFrame:
+    """No-argument replay when kwargs are empty. That is the locked official path."""
+    kwargs = {} if rules is None else rules["kwargs"]
     with _LOCK:
-        key = f"legacy:{name}"
+        key = f"legacy:{name}" if not kwargs else f"legacy:{name}:{_stable(kwargs)}"
         if key not in _CACHE:
-            _CACHE[key] = run_close_stops(_bars_frame(), blackout_set(name))
+            _CACHE[key] = run_close_stops(_bars_frame(), blackout_set(name), **kwargs)
         return _CACHE[key]
 
 
-def _corrected_frame(name: str, enforce_warmup: bool = True) -> pd.DataFrame:
+def _corrected_frame(name: str, enforce_warmup: bool = True, rules: dict | None = None) -> pd.DataFrame:
+    kwargs = {} if rules is None else rules["kwargs"]
     with _LOCK:
-        key = f"corrected:{name}:{int(bool(enforce_warmup))}"
+        suffix = _stable(kwargs)
+        key = f"corrected:{name}:{int(bool(enforce_warmup))}" if not suffix else f"corrected:{name}:{int(bool(enforce_warmup))}:{suffix}"
         if key not in _CACHE:
             _CACHE[key] = run(
                 _bars_frame(),
                 blackout=blackout_set(name),
                 cost_per_side=COST_PER_SIDE,
                 enforce_warmup=bool(enforce_warmup),
+                **kwargs,
             )
+        return _CACHE[key]
+
+
+def _cap_pair_frames(book: str, name: str, enforce_warmup: bool, rules: dict) -> dict:
+    """Both cap modes of one rule set. Numeric overrides are shared. Cap mode is not."""
+    numeric = _numeric_kwargs(rules)
+    warm = int(bool(enforce_warmup)) if book == "corrected" else "na"
+    key = f"pair:{book}:{name}:{warm}:{_stable(numeric)}"
+    with _LOCK:
+        if key not in _CACHE:
+            if book == "legacy":
+                _CACHE[key] = rerun_legacy_caps(_bars_frame(), blackout_set(name), **numeric)
+            else:
+                _CACHE[key] = rerun_corrected_caps(
+                    _bars_frame(),
+                    blackout_set(name),
+                    COST_PER_SIDE,
+                    enforce_warmup=bool(enforce_warmup),
+                    **numeric,
+                )
         return _CACHE[key]
 
 
@@ -298,20 +552,80 @@ def _fill_views(grosses: list[float], dates, times) -> dict:
     return {"by_cost": by_cost, "equity": equity, "grid": grid_rows}
 
 
-def _rule_levels(side: str, entry: float) -> dict:
-    """Chart annotation of the frozen constants. Not a fill.
+def _rule_levels(side: str, entry: float, stop: float = STOP, target: float = TARGET) -> dict:
+    """Chart annotation of the stop and target passed to the engine. Not a fill.
 
-    Fills stay on exit_stop and exit_close from engine.backtest.run.
+    Fills stay on the prices the engine returned.
     """
     if side == "long":
-        stop_level = entry * (1.0 - STOP)
-        target_level = entry * (1.0 + TARGET)
+        stop_level = entry * (1.0 - stop)
+        target_level = entry * (1.0 + target)
     else:
-        stop_level = entry * (1.0 + STOP)
-        target_level = entry * (1.0 - TARGET)
+        stop_level = entry * (1.0 + stop)
+        target_level = entry * (1.0 - target)
     return {
         "stop_level": round(stop_level, 6),
         "target_level": round(target_level, 6),
+    }
+
+
+def _legacy_mode_summary(frame: pd.DataFrame) -> dict:
+    dates = [str(value) for value in frame["date"]]
+    times = [str(value) for value in frame["signal_time"]]
+    nets = [float(value) for value in frame["net_pct"]]
+    grosses = [float(value) for value in frame["gross_pct"]]
+    summary = _summarize(nets, grosses)
+    _curve, max_dd = _equity(dates, times, nets)
+    summary["max_drawdown_pct"] = max_dd
+    return summary
+
+
+def _corrected_mode_summary(frame: pd.DataFrame) -> dict:
+    """Stop-or-gap fill at the locked commission. Same reduction as the fee card."""
+    dates = [str(value) for value in frame["date"]]
+    times = [str(value) for value in frame["signal_time"]]
+    grosses = [float(value) for value in frame["gross_stop"]]
+    nets = [net_of_commission(gross, COST_PER_SIDE) * 100.0 for gross in grosses]
+    gross_pct = [gross * 100.0 for gross in grosses]
+    summary = _summarize(nets, gross_pct)
+    _curve, max_dd = _equity(dates, times, nets)
+    summary["max_drawdown_pct"] = max_dd
+    return summary
+
+
+def _cap_rerun_payload(book: str, name: str, enforce_warmup: bool, rules: dict) -> dict:
+    frames = _cap_pair_frames(book, name, enforce_warmup, rules)
+    modes = []
+    for mode in (CAP_SAME_SESSION, CAP_EXPANDING):
+        frame = frames[mode]
+        summary = _legacy_mode_summary(frame) if book == "legacy" else _corrected_mode_summary(frame)
+        mode_rules = dict(rules)
+        mode_rules["cap_mode"] = mode
+        official = _legacy_is_official(name, mode_rules) if book == "legacy" else False
+        modes.append(
+            {
+                "cap_mode": mode,
+                "official": official,
+                "role": "official" if official else "diagnostic",
+                "blackout": name,
+                "trades": summary["trades"],
+                "wins": summary["wins"],
+                "win_rate": summary["win_rate"],
+                "gross_pct": summary["gross_pct"],
+                "net_pct": summary["net_pct"],
+                "net_pct_2dp": summary["net_pct_2dp"],
+                "fees_pct": summary["fees_pct"],
+                "max_drawdown_pct": summary["max_drawdown_pct"],
+            }
+        )
+    return {
+        "official": False,
+        "role": "cap_rerun",
+        "book": book,
+        "blackout": name,
+        "source": "engine.legacy.rerun_cap_modes" if book == "legacy" else "engine.backtest.rerun_cap_modes",
+        "call": _call_cap_rerun(book, name, enforce_warmup, _numeric_kwargs(rules)),
+        "modes": modes,
     }
 
 
@@ -340,12 +654,14 @@ def _sample_payload(bars: pd.DataFrame) -> dict:
     }
 
 
-def _official_payload(name: str) -> dict:
-    frame = _legacy_frame(name)
+def _official_payload(name: str, rules: dict | None = None) -> dict:
+    rules = rules or rules_from_mapping({}, book="legacy")
+    frame = _legacy_frame(name, rules)
+    official = _legacy_is_official(name, rules)
     filename = {
         "none": "NVDA_v3_clean_noblackout_trades.csv",
         "handover": "NVDA_v3_clean_blackout_trades.csv",
-    }.get(name)
+    }.get(name) if official else None
     replay_matches = None
     stored = None
     if filename:
@@ -366,6 +682,7 @@ def _official_payload(name: str) -> dict:
     stored_rows = stored.to_dict(orient="records") if stored is not None and replay_matches else None
     for index, rec in enumerate(frame.itertuples(index=False)):
         extra = stored_rows[index] if stored_rows else {}
+        levels = None if official else _rule_levels(rec.side, float(rec.entry), rules["stop"], rules["target"])
         rows.append(
             {
                 "date": str(rec.date),
@@ -380,19 +697,22 @@ def _official_payload(name: str) -> dict:
                 "net_pct": round(float(rec.net_pct), 4),
                 "mom15_pct": _round(extra.get("mom15_pct")) if extra else None,
                 "thresh_pct": _round(extra.get("thresh_pct")) if extra else None,
+                "stop_level": None if levels is None else levels["stop_level"],
+                "target_level": None if levels is None else levels["target_level"],
                 "cum": curve[index]["cum"],
             }
         )
-    book_id = "official-none" if name == "none" else "official-handover"
+    book_id = "official-none" if name == "none" and official else "official-handover" if name == "handover" and official else f"legacy-{name}"
     return {
         "id": book_id,
-        "official": True,
-        "role": "official",
+        "shape": "legacy",
+        "official": official,
+        "role": "official" if official else "diagnostic",
         "blackout": name,
         "blackout_dates": _dates(name),
         "fill": "close_checked",
         "source": "engine.legacy.run_close_stops",
-        "call": _call_legacy(name),
+        "call": _call_legacy(name, rules["kwargs"]),
         "bundled_file": filename,
         "replay_matches_file": replay_matches,
         "cost_per_side": COST_PER_SIDE,
@@ -401,11 +721,16 @@ def _official_payload(name: str) -> dict:
         "summary": summary,
         "equity": curve,
         "trades": rows,
+        "rules": _public_rules(rules),
+        "cap_rerun": _cap_rerun_payload("legacy", name, True, rules),
+        "chart_vwap": "expanding_legacy" if rules["cap_mode"] == CAP_EXPANDING else "stored",
+        "enforce_warmup": None,
     }
 
 
-def _corrected_payload(name: str, enforce_warmup: bool = True) -> dict:
-    frame = _corrected_frame(name, enforce_warmup)
+def _corrected_payload(name: str, enforce_warmup: bool = True, rules: dict | None = None) -> dict:
+    rules = rules or rules_from_mapping({}, book="corrected")
+    frame = _corrected_frame(name, enforce_warmup, rules)
     dates = [str(value) for value in frame["date"]]
     times = [str(value) for value in frame["signal_time"]]
     stop_gross = [float(value) for value in frame["gross_stop"]]
@@ -415,7 +740,7 @@ def _corrected_payload(name: str, enforce_warmup: bool = True) -> dict:
     rows = []
     for index, rec in enumerate(frame.itertuples(index=False)):
         entry = float(rec.entry)
-        levels = _rule_levels(rec.side, entry)
+        levels = _rule_levels(rec.side, entry, rules["stop"], rules["target"])
         net_stop = {}
         net_close = {}
         net_diff = {}
@@ -444,7 +769,7 @@ def _corrected_payload(name: str, enforce_warmup: bool = True) -> dict:
                 "prices_differ": abs(float(rec.exit_stop) - float(rec.exit_close)) > 1e-8,
                 "stop_level": levels["stop_level"],
                 "target_level": levels["target_level"],
-                "levels_are": "annotation_of_engine_constants_not_a_fill",
+                "levels_are": "annotation_of_the_stop_and_target_passed_to_the_engine_not_a_fill",
                 "net_stop_by_cost": net_stop,
                 "net_close_by_cost": net_close,
                 "net_diff_by_cost": net_diff,
@@ -465,14 +790,18 @@ def _corrected_payload(name: str, enforce_warmup: bool = True) -> dict:
     split = chronological_split(bars, frame, "net_stop")
     return {
         "id": f"diagnostic-{name}",
+        "shape": "corrected",
         "official": False,
         "role": "diagnostic",
         "blackout": name,
         "blackout_dates": _dates(name),
         "source": "engine.backtest.run",
-        "call": _call_corrected(name, enforce_warmup),
+        "call": _call_corrected(name, enforce_warmup, rules["kwargs"]),
         "enforce_warmup": bool(enforce_warmup),
         "breaker": "off",
+        "rules": _public_rules(rules),
+        "cap_rerun": _cap_rerun_payload("corrected", name, enforce_warmup, rules),
+        "chart_vwap": "same_session" if rules["cap_mode"] == CAP_SAME_SESSION else "causal",
         "cost_per_side": COST_PER_SIDE,
         "borrow_annual": BORROW_ANNUAL,
         "trades_independent_of_fee": True,
@@ -538,6 +867,26 @@ def cap_day(date: str) -> dict:
     }
 
 
+def _same_session_vwap() -> list:
+    """Corrected-engine VWAP when cap_mode is the official full-session median."""
+    with _LOCK:
+        if "vwap_same_session" not in _CACHE:
+            frame = add_features(_bars_frame(), cap_mode=CAP_SAME_SESSION)
+            _CACHE["vwap_same_session"] = frame["vwap"].to_numpy(dtype=float)
+        return _CACHE["vwap_same_session"]
+
+
+def _legacy_expanding_vwap() -> list:
+    """Close-stop VWAP on the causal cap. The stored column is the full-session cap."""
+    with _LOCK:
+        if "vwap_legacy_expanding" not in _CACHE:
+            bars = _bars_frame()
+            volume = capped_volume(bars["vol_raw"], bars["date"].astype(str), CAP_MULTIPLE, CAP_EXPANDING)
+            frame = close_stop_features(bars, volume)
+            _CACHE["vwap_legacy_expanding"] = frame["vwap"].to_numpy(dtype=float)
+        return _CACHE["vwap_legacy_expanding"]
+
+
 def bars_payload() -> list:
     with _LOCK:
         if "bars_payload" in _CACHE:
@@ -546,6 +895,8 @@ def bars_payload() -> list:
         featured = _features()
         stored = bars["vwap"].to_numpy(dtype=float) if "vwap" in bars.columns else None
         causal = featured["vwap"].to_numpy(dtype=float)
+        same_session = _same_session_vwap()
+        expanding_legacy = _legacy_expanding_vwap()
         payload = []
         for index, rec in enumerate(bars.itertuples(index=False)):
             stored_vwap = None if stored is None else _round(stored[index], 6)
@@ -559,6 +910,8 @@ def bars_payload() -> list:
                     round(float(rec.close), 6),
                     stored_vwap,
                     _round(causal[index], 6),
+                    _round(same_session[index], 6),
+                    _round(expanding_legacy[index], 6),
                 ]
             )
         _CACHE["bars_payload"] = payload
@@ -815,31 +1168,42 @@ def cap_variant_books() -> list[dict]:
 def _gaps() -> list[dict]:
     return [
         {
-            "id": "frozen-rules",
+            "id": "rule-parameters",
             "en": (
-                "engine.backtest.run accepts the bar frame, blackout, cost_per_side, enforce_warmup, "
-                "and an optional CircuitBreaker. STOP, TARGET, HOLD_BARS, THRESH_FLOOR, ATR_MULTIPLE, "
-                "VOLUME_MULTIPLE, and MAX_COMPLETED_TRADES_PER_DAY are still imports, not arguments. "
-                "This workbench wires enforce_warmup and leaves the breaker off: the engine has no "
-                "precommitted limit, and this page does not fill one in from the sample."
+                "engine.backtest.run and engine.legacy.run_close_stops accept stop, target, hold, "
+                "threshold, cap_multiple, and cap_mode. Omitting them keeps the locked constants: "
+                "STOP, TARGET, HOLD_BARS, THRESH_FLOOR, and CAP_MULTIPLE. cap_mode is same_session "
+                "(the official full-session median on the close-stop replay) or expanding (the causal "
+                "median, not an official benchmark). This page can change one of those fields at a time "
+                "and reruns both cap modes on the same bars. It does not sweep them. cap_multiple stays "
+                "on the engine default. ATR_MULTIPLE, VOLUME_MULTIPLE, and MAX_COMPLETED_TRADES_PER_DAY "
+                "are still not arguments. The circuit breaker is not passed: the engine has no "
+                "precommitted limit, and this page does not invent one from the sample."
             ),
             "zh": (
-                "engine.backtest.run 接受 K 线、blackout、cost_per_side、enforce_warmup，以及可选的 CircuitBreaker。"
-                "止损、止盈、持有根数、阈值下限、ATR 倍数、量倍数、每日笔数上限仍然是内部常量，不是参数。"
-                "本工作台接上了 enforce_warmup，熔断保持关闭：引擎没有事先写定的阈值，本页也不会用这份样本去填一个。"
+                "engine.backtest.run 和 engine.legacy.run_close_stops 接受止损、止盈、持有根数、阈值下限、"
+                "成交量封顶倍数和封顶方式。不传这些参数就沿用锁定常量：STOP、TARGET、HOLD_BARS、THRESH_FLOOR、CAP_MULTIPLE。"
+                "封顶方式只有 same_session（收盘价止损回放上的正式全日中位数）和 expanding（因果中位数，不是正式基准）。"
+                "本页一次只改其中一个字段，并在同一批 K 线上重放两种封顶。这里不做扫描。封顶倍数保持引擎默认。"
+                "ATR 倍数、量倍数和每日笔数上限仍然不是参数。熔断不传入：引擎没有事先写定的阈值，本页也不会用这份样本去编一个。"
             ),
         },
         {
             "id": "cap-ab",
             "en": (
-                "engine.diagnostics.cap_diagnostics reruns the old close-stop loop under four volume caps "
-                "on NVDA_v2_expanded_bars.csv. Those rows are on this page and are not the official account. "
-                "engine.backtest.run still has no cap argument; its book is a different fill. "
-                "The volume chart is vol_raw, vol_lookahead, and vol_causal from add_features."
+                "engine.legacy.rerun_cap_modes and engine.backtest.rerun_cap_modes rerun one rule set "
+                "under same_session and expanding on NVDA_v3_clean_bars.csv. Expanding is a diagnostic. "
+                "same_session inside the corrected engine is also not the official +0.03% / +0.37% account. "
+                "engine.diagnostics.cap_diagnostics still shows the older four-way table on "
+                "NVDA_v2_expanded_bars.csv, including prior_day. prior_day is not a cap_mode run() accepts. "
+                "Those rows are not the official account. The volume chart is vol_raw, vol_lookahead, and "
+                "vol_causal from add_features."
             ),
             "zh": (
-                "engine.diagnostics.cap_diagnostics 会在 NVDA_v2_expanded_bars.csv 上用四种成交量封顶重放旧的收盘价止损循环。"
-                "这些行显示在本页，不是正式账户。engine.backtest.run 仍然没有封顶参数，它的账是另一套成交。"
+                "engine.legacy.rerun_cap_modes 和 engine.backtest.rerun_cap_modes 会在 NVDA_v3_clean_bars.csv 上"
+                "用同一套规则重放 same_session 和 expanding。expanding 是诊断。修正引擎里的 same_session 也不是"
+                "正式账户的 +0.03% / +0.37%。engine.diagnostics.cap_diagnostics 仍在 NVDA_v2_expanded_bars.csv 上"
+                "显示旧的四种封顶，其中包含 prior_day。prior_day 不是 run() 接受的 cap_mode。这些行都不是正式账户。"
                 "成交量图仍是 add_features 的 vol_raw、vol_lookahead、vol_causal。"
             ),
         },
@@ -887,10 +1251,17 @@ def workspace() -> dict:
         "constants": {
             "stop": STOP,
             "target": TARGET,
+            "hold": HOLD_BARS,
+            "threshold": THRESH_FLOOR,
+            "cap_multiple": CAP_MULTIPLE,
+            "cap_modes": list(CAP_MODES),
+            "legacy_cap_mode": CAP_SAME_SESSION,
+            "corrected_cap_mode": CAP_EXPANDING,
             "cost_grid": list(COST_GRID),
             "cost_per_side": COST_PER_SIDE,
             "borrow_annual": BORROW_ANNUAL,
             "blackouts": {name: _dates(name) for name in BLACKOUTS},
+            "rules": locked_rules(),
         },
         "official": [_official_payload("none"), _official_payload("handover")],
         "diagnostic": _corrected_payload("none", True),
@@ -901,34 +1272,76 @@ def workspace() -> dict:
     }
 
 
-def run_payload(blackout: str, enforce_warmup: bool = True) -> dict:
+def run_payload(blackout: str, enforce_warmup: bool = True, book: str = "corrected", rules: dict | None = None) -> dict:
     if blackout not in BLACKOUTS:
         raise ValueError(f"blackout must be one of {BLACKOUTS}")
+    if book not in BOOKS:
+        raise ValueError(f"book must be one of {BOOKS}")
     warmup = _warmup_flag(enforce_warmup)
-    payload = _corrected_payload(blackout, warmup)
+    chosen = rules if rules is not None else rules_from_mapping({}, book=book)
+    if chosen["book"] != book:
+        raise ValueError("rules do not match the requested book")
+    if book == "legacy":
+        payload = _official_payload(blackout, chosen)
+    else:
+        payload = _corrected_payload(blackout, warmup, chosen)
     payload["sample"] = _sample_payload(_bars_frame())
     return payload
 
 
+def run_request(body: dict) -> dict:
+    """POST /api/run. Unknown keys and borrow kwargs are rejected before the engine."""
+    if not isinstance(body, dict):
+        raise ValueError("JSON object required")
+    _reject_keys(body, RUN_KEYS)
+    blackout = str(body.get("blackout", "none"))
+    book = str(body.get("book", "corrected"))
+    warmup = _warmup_flag(body.get("enforce_warmup", True))
+    rules = rules_from_mapping(body, book=book)
+    return run_payload(blackout, warmup, book, rules)
+
+
 def export_csv(spec: dict) -> tuple[str, str]:
+    if not isinstance(spec, dict):
+        raise ValueError("JSON object required")
+    _reject_keys(spec, EXPORT_KEYS)
     kind = spec.get("kind")
     layout = spec.get("layout", "engine")
     if kind == "official":
         name = spec.get("blackout", "none")
         if name not in ("none", "handover"):
             raise ValueError("official export blackout must be none or handover")
-        frame = _legacy_frame(name)
+        rules = rules_from_mapping(spec, book="legacy")
+        if not _legacy_is_official(name, rules):
+            raise ValueError("official export only allows the locked close-stop parameters")
+        frame = _legacy_frame(name, rules)
         filename = f"OFFICIAL-legacy-{name}.csv"
+        return filename, frame.to_csv(index=False)
+    if kind == "legacy":
+        name = spec.get("blackout", "none")
+        if name not in BLACKOUTS:
+            raise ValueError(f"blackout must be one of {BLACKOUTS}")
+        rules = rules_from_mapping(spec, book="legacy")
+        if _legacy_is_official(name, rules):
+            frame = _legacy_frame(name, rules)
+            return f"OFFICIAL-legacy-{name}.csv", frame.to_csv(index=False)
+        frame = _legacy_frame(name, rules)
+        filename = f"NOT-OFFICIAL-legacy-{rules['cap_mode']}-{name}.csv"
+        if layout == "table":
+            payload = _official_payload(name, rules)
+            table = pd.DataFrame(payload["trades"])
+            return filename.replace(".csv", "-table.csv"), table.to_csv(index=False)
         return filename, frame.to_csv(index=False)
     if kind == "corrected":
         name = spec.get("blackout", "none")
         if name not in BLACKOUTS:
             raise ValueError(f"blackout must be one of {BLACKOUTS}")
         warmup = _warmup_flag(spec.get("enforce_warmup", True))
-        frame = _corrected_frame(name, warmup)
-        filename = f"NOT-OFFICIAL-corrected-{name}.csv"
+        rules = rules_from_mapping(spec, book="corrected")
+        frame = _corrected_frame(name, warmup, rules)
+        filename = f"NOT-OFFICIAL-corrected-{rules['cap_mode']}-{name}.csv"
         if layout == "table":
-            payload = _corrected_payload(name, warmup)
+            payload = _corrected_payload(name, warmup, rules)
             table = pd.DataFrame(payload["trades"])
             return filename.replace(".csv", "-table.csv"), table.to_csv(index=False)
         return filename, frame.to_csv(index=False)
@@ -937,4 +1350,4 @@ def export_csv(spec: dict) -> tuple[str, str]:
         tag = "NOT-REPLAYED-" if book["unreproducible"] else "HISTORICAL-"
         filename = f"{tag}{book['file']}"
         return filename, frame.to_csv(index=False)
-    raise ValueError("export kind must be official, corrected, or archive")
+    raise ValueError("export kind must be official, legacy, corrected, or archive")

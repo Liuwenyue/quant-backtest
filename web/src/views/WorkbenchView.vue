@@ -20,6 +20,12 @@ const warmup = ref(true);
 const fill = ref("stop");
 const costKey = ref("0.0003");
 const view = ref("diagnostic");
+const book = ref("corrected");
+const stop = ref(null);
+const target = ref(null);
+const hold = ref(null);
+const threshold = ref(null);
+const capMode = ref("expanding");
 const current = ref(null);
 const running = ref(false);
 const pins = ref([]);
@@ -34,9 +40,12 @@ const caps = computed(() => workspace.value?.caps);
 const officialNone = computed(() => workspace.value?.official?.find((book) => book.id === "official-none"));
 const officialHandover = computed(() => workspace.value?.official?.find((book) => book.id === "official-handover"));
 
-function shapeOfficial(book) {
+function shapeLegacy(book) {
+  const official = book.official !== false;
   return {
-    official: true,
+    official,
+    book: "legacy",
+    rules: book.rules || null,
     trades: book.trades.map((row) => ({
       date: row.date,
       signalTime: row.signal_time,
@@ -51,14 +60,14 @@ function shapeOfficial(book) {
       cum: row.cum,
       mom: row.mom15_pct,
       thresh: row.thresh_pct,
-      stopLevel: null,
-      targetLevel: null,
+      stopLevel: row.stop_level ?? null,
+      targetLevel: row.target_level ?? null,
       exitOther: null,
     })),
     summary: book.summary,
     equity: book.equity,
-    vwap: "stored",
-    showLevels: false,
+    vwap: book.chart_vwap || "stored",
+    showLevels: !official && book.rules != null,
     call: book.call,
     tradedSessions: book.sessions_with_trades,
     matches: book.replay_matches_file,
@@ -66,20 +75,19 @@ function shapeOfficial(book) {
     fill: "close_checked",
     cost: book.cost_pct,
     feeChangesWin: false,
+    feeGrid: null,
   };
 }
 
-const shown = computed(() => {
-  if (view.value === "official-none" && officialNone.value) return shapeOfficial(officialNone.value);
-  if (view.value === "official-handover" && officialHandover.value) return shapeOfficial(officialHandover.value);
-  const book = current.value;
-  if (!book) return null;
+function shapeCorrected(book) {
   const block = book.fills[fill.value];
   const summary = block.by_cost[costKey.value];
   const equity = block.equity[costKey.value];
   const useStop = fill.value === "stop";
   return {
     official: false,
+    book: "corrected",
+    rules: book.rules || null,
     trades: book.trades.map((row, index) => ({
       date: row.date,
       signalTime: row.signal_time,
@@ -101,7 +109,7 @@ const shown = computed(() => {
     })),
     summary,
     equity,
-    vwap: "causal",
+    vwap: book.chart_vwap || (book.rules?.cap_mode === "same_session" ? "same_session" : "causal"),
     showLevels: true,
     call: book.call,
     tradedSessions: book.sessions_with_trades,
@@ -115,6 +123,20 @@ const shown = computed(() => {
     split: book.split,
     feeGrid: useStop ? book.fee_grid_stop : book.fee_grid_close,
   };
+}
+
+const activePayload = computed(() => {
+  if (view.value === "official-none") return officialNone.value;
+  if (view.value === "official-handover") return officialHandover.value;
+  if (view.value === "diagnostic") return reference.value;
+  return current.value;
+});
+
+const shown = computed(() => {
+  const payload = activePayload.value;
+  if (!payload) return null;
+  if (payload.shape === "legacy" || payload.fill === "close_checked") return shapeLegacy(payload);
+  return shapeCorrected(payload);
 });
 
 const model = computed(() => {
@@ -141,11 +163,139 @@ const model = computed(() => {
     lastClose: file.last_close,
     matches: viewModel.matches,
     feeChangesWin: viewModel.feeChangesWin,
+    banner: bannerText(viewModel),
   };
 });
 
+const locked = computed(() => workspace.value?.constants?.rules || null);
+
+function nearly(left, right) {
+  const a = Number(left);
+  const b = Number(right);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9;
+}
+
+function positiveNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0;
+}
+
+function positiveInt(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 1;
+}
+
+const defaultCap = computed(() => {
+  if (!locked.value) return "expanding";
+  return book.value === "legacy" ? locked.value.legacy_cap_mode : locked.value.corrected_cap_mode;
+});
+
+const deviations = computed(() => {
+  if (!locked.value || stop.value == null) return [];
+  const names = [];
+  if (!nearly(stop.value, locked.value.stop)) names.push("stop");
+  if (!nearly(target.value, locked.value.target)) names.push("target");
+  if (Number(hold.value) !== Number(locked.value.hold)) names.push("hold");
+  if (!nearly(threshold.value, locked.value.threshold)) names.push("threshold");
+  if (capMode.value !== defaultCap.value) names.push("cap_mode");
+  return names;
+});
+
+const rulesValid = computed(() => (
+  positiveNumber(stop.value)
+  && positiveNumber(target.value)
+  && positiveInt(hold.value)
+  && positiveNumber(threshold.value)
+  && (capMode.value === "same_session" || capMode.value === "expanding")
+));
+
+const canRun = computed(() => rulesValid.value && deviations.value.length <= 1);
+
+function fractionHint(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "";
+  return t("rules.fraction", { value: number, pct: (number * 100).toFixed(2) });
+}
+
+function applyLocked(nextBook = book.value) {
+  const rules = workspace.value?.constants?.rules;
+  if (!rules) return;
+  book.value = nextBook;
+  stop.value = rules.stop;
+  target.value = rules.target;
+  hold.value = rules.hold;
+  threshold.value = rules.threshold;
+  capMode.value = nextBook === "legacy" ? rules.legacy_cap_mode : rules.corrected_cap_mode;
+}
+
+function selectBook(next) {
+  const rules = locked.value;
+  const previousDefault = book.value === "legacy" ? rules?.legacy_cap_mode : rules?.corrected_cap_mode;
+  const keepCap = capMode.value !== previousDefault;
+  book.value = next;
+  if (!keepCap && rules) {
+    capMode.value = next === "legacy" ? rules.legacy_cap_mode : rules.corrected_cap_mode;
+  }
+}
+
+function bannerText(viewModel) {
+  if (!viewModel || viewModel.official) return "";
+  if (viewModel.book === "corrected") return t("rules.bannerCorrected");
+  if (viewModel.rules?.cap_mode === "expanding") return t("rules.bannerExpanding");
+  if (viewModel.rules && viewModel.rules.locked === false) return t("rules.bannerEducational");
+  return t("notOfficial");
+}
+
+function capRows(pair, label) {
+  if (!pair?.modes) return [];
+  return pair.modes.map((row) => ({
+    ...row,
+    key: `${label}-${pair.blackout}-${row.cap_mode}`,
+    label,
+  }));
+}
+
 const days = computed(() => sample.value?.session_dates || []);
-const dirty = computed(() => current.value && (current.value.blackout !== blackout.value || current.value.enforce_warmup !== warmup.value));
+const dirty = computed(() => {
+  if (view.value !== "run" || !current.value?.rules) return false;
+  const rules = current.value.rules;
+  const warmupMoved = book.value === "corrected" && current.value.enforce_warmup !== warmup.value;
+  return (
+    warmupMoved
+    || current.value.blackout !== blackout.value
+    || book.value !== rules.book
+    || !nearly(stop.value, rules.stop)
+    || !nearly(target.value, rules.target)
+    || Number(hold.value) !== Number(rules.hold)
+    || !nearly(threshold.value, rules.threshold)
+    || capMode.value !== rules.cap_mode
+  );
+});
+const lockedLegacyCaps = computed(() => {
+  const rows = [];
+  for (const item of workspace.value?.official || []) {
+    rows.push(...capRows(item.cap_rerun, "legacy"));
+  }
+  return rows;
+});
+const lockedCorrectedCaps = computed(() => capRows(reference.value?.cap_rerun, "corrected"));
+const runCaps = computed(() => (view.value === "run" ? capRows(current.value?.cap_rerun, "run") : []));
+
+function levelPct(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  return (number * 100).toFixed(2);
+}
+
+const vwapCaption = computed(() => {
+  const key = {
+    causal: "chart.vwapCausal",
+    stored: "chart.vwapStored",
+    same_session: "chart.vwapSameSession",
+    expanding_legacy: "chart.vwapExpandingLegacy",
+  }[shown.value?.vwap];
+  return key ? t(key) : t("chart.vwapMissing");
+});
 const showMom = computed(() => shown.value?.trades.some((row) => row.mom != null));
 const referenceFees = computed(() => reference.value?.fee_grid_stop || []);
 const closeReference = computed(() => reference.value?.fills.close.by_cost["0.0003"]);
@@ -207,6 +357,13 @@ function blackoutDates(name) {
   return (workspace.value?.constants.blackouts[name] || []).join(", ") || "—";
 }
 
+function blackoutLabel(name) {
+  if (name === "none") return t("controls.none");
+  if (name === "session") return t("controls.session");
+  if (name === "handover") return t("controls.handover");
+  return name;
+}
+
 async function loadCap(date) {
   if (!date) return;
   try {
@@ -218,11 +375,21 @@ async function loadCap(date) {
 }
 
 async function runBacktest() {
+  if (!canRun.value) return;
   running.value = true;
   error.value = "";
   try {
-    current.value = await postJson("/api/run", { blackout: blackout.value, enforce_warmup: warmup.value });
-    view.value = "diagnostic";
+    current.value = await postJson("/api/run", {
+      blackout: blackout.value,
+      enforce_warmup: warmup.value,
+      book: book.value,
+      stop: stop.value,
+      target: target.value,
+      hold: hold.value,
+      threshold: threshold.value,
+      cap_mode: capMode.value,
+    });
+    view.value = "run";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -277,15 +444,41 @@ function exportComparison() {
   URL.revokeObjectURL(url);
 }
 
+function exportSpec(layout) {
+  const payload = activePayload.value;
+  const rules = payload?.rules;
+  const fields = rules
+    ? {
+        stop: rules.stop,
+        target: rules.target,
+        hold: rules.hold,
+        threshold: rules.threshold,
+        cap_mode: rules.cap_mode,
+      }
+    : {};
+  if (payload?.shape === "legacy" || view.value.startsWith("official")) {
+    return {
+      kind: payload?.official ? "official" : "legacy",
+      blackout: payload?.blackout || "none",
+      layout,
+      ...fields,
+    };
+  }
+  return {
+    kind: "corrected",
+    blackout: payload?.blackout || "none",
+    enforce_warmup: payload?.enforce_warmup !== false,
+    layout,
+    ...fields,
+  };
+}
+
 async function exportEngine() {
-  if (view.value === "official-none") await downloadExport({ kind: "official", blackout: "none", layout: "engine" });
-  else if (view.value === "official-handover") await downloadExport({ kind: "official", blackout: "handover", layout: "engine" });
-  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, enforce_warmup: current.value.enforce_warmup, layout: "engine" });
+  await downloadExport(exportSpec("engine"));
 }
 
 async function exportTable() {
-  if (view.value.startsWith("official")) await exportEngine();
-  else await downloadExport({ kind: "corrected", blackout: current.value.blackout, enforce_warmup: current.value.enforce_warmup, layout: "table" });
+  await downloadExport(exportSpec("table"));
 }
 
 onMounted(async () => {
@@ -294,6 +487,7 @@ onMounted(async () => {
     workspace.value = body;
     bars.value = barBody.bars;
     current.value = body.diagnostic;
+    applyLocked("corrected");
     capDate.value = body.sample.session_dates[0];
     day.value = body.diagnostic.trades[0]?.date || body.sample.session_dates[0];
     await loadCap(capDate.value);
@@ -342,6 +536,33 @@ watch(shown, (value) => {
           <button type="button" class="ghost" :class="{ on: view === 'official-none' }" @click="view = 'official-none'">{{ t("controls.show") }} · 56</button>
           <button type="button" class="ghost" :class="{ on: view === 'official-handover' }" @click="view = 'official-handover'">{{ t("controls.show") }} · 38</button>
         </div>
+        <h3 class="section-gap">{{ t("rules.pairTitle") }}</h3>
+        <p class="note">{{ t("rules.pairLocked") }} {{ t("rules.pairNote") }}</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="left">{{ t("rules.blackout") }}</th>
+                <th class="left">{{ t("rules.capMode") }}</th>
+                <th>{{ t("overview.trades") }}</th>
+                <th>{{ t("overview.net") }}</th>
+                <th>{{ t("overview.exact") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in lockedLegacyCaps" :key="row.key">
+                <td class="left">
+                  <span class="badge" :class="row.official ? 'ok' : 'no'">{{ row.official ? t("official") : t("notOfficial") }}</span>
+                  {{ blackoutLabel(row.blackout) }}
+                </td>
+                <td class="left">{{ t(`rules.cap.${row.cap_mode}`) }}</td>
+                <td>{{ row.trades }}</td>
+                <td :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</td>
+                <td :data-testid="`legacy-cap-${row.blackout}-${row.cap_mode}`" :class="tone(row.net_pct)">{{ fmtPct(row.net_pct, 4) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section class="card diagnostic">
@@ -366,6 +587,55 @@ watch(shown, (value) => {
 
       <section class="card">
         <h2>{{ t("controls.title") }}</h2>
+        <h3>{{ t("rules.title") }}</h3>
+        <p v-if="locked" class="note">{{ t("rules.lockedNote", { stop: locked.stop, target: locked.target, hold: locked.hold, threshold: locked.threshold }) }}</p>
+        <p class="note">{{ t("rules.oneNote") }}</p>
+        <p class="note">{{ book === "legacy" ? t("rules.legacyNote") : t("rules.correctedNote") }}</p>
+        <p class="note">{{ t("rules.breakerOff") }}</p>
+        <div class="rule-grid">
+          <label>
+            {{ t("rules.stop") }}
+            <input v-model.number="stop" type="number" min="0" step="0.001" data-testid="rule-stop" />
+            <span class="note">{{ fractionHint(stop) }}</span>
+          </label>
+          <label>
+            {{ t("rules.target") }}
+            <input v-model.number="target" type="number" min="0" step="0.001" data-testid="rule-target" />
+            <span class="note">{{ fractionHint(target) }}</span>
+          </label>
+          <label>
+            {{ t("rules.hold") }}
+            <input v-model.number="hold" type="number" min="1" step="1" data-testid="rule-hold" />
+            <span class="note">{{ t("rules.holdHelp") }}</span>
+          </label>
+          <label>
+            {{ t("rules.threshold") }}
+            <input v-model.number="threshold" type="number" min="0" step="0.001" data-testid="rule-threshold" />
+            <span class="note">{{ fractionHint(threshold) }} {{ t("rules.thresholdHelp") }}</span>
+          </label>
+        </div>
+        <p v-if="locked" class="note">{{ t("rules.capMultiple", { value: locked.cap_multiple }) }}</p>
+        <div class="toolbar">
+          <div>
+            <span class="note">{{ t("rules.book") }}</span>
+            <div class="choices">
+              <button type="button" class="ghost" :class="{ on: book === 'corrected' }" data-testid="book-corrected" @click="selectBook('corrected')">{{ t("rules.corrected") }}</button>
+              <button type="button" class="ghost" :class="{ on: book === 'legacy' }" data-testid="book-legacy" @click="selectBook('legacy')">{{ t("rules.legacy") }}</button>
+            </div>
+          </div>
+          <div>
+            <span class="note">{{ t("rules.capMode") }}</span>
+            <div class="choices">
+              <button type="button" class="ghost" :class="{ on: capMode === 'same_session' }" data-testid="cap-same-session" @click="capMode = 'same_session'">{{ t("rules.cap.same_session") }}</button>
+              <button type="button" class="ghost" :class="{ on: capMode === 'expanding' }" data-testid="cap-expanding" @click="capMode = 'expanding'">{{ t("rules.cap.expanding") }}</button>
+            </div>
+          </div>
+          <button type="button" class="ghost" @click="applyLocked('corrected')">{{ t("rules.reset") }}</button>
+        </div>
+        <p class="note">{{ t("rules.capHelp") }}</p>
+        <p class="note">{{ t("rules.warmupNote") }}</p>
+        <p v-if="!rulesValid" class="note neg">{{ t("rules.invalid") }}</p>
+        <p v-else-if="deviations.length > 1" class="note neg">{{ t("rules.tooMany", { names: deviations.join(", ") }) }}</p>
         <div class="toolbar">
           <label>
             {{ t("controls.blackout") }}
@@ -382,7 +652,7 @@ watch(shown, (value) => {
               <button type="button" class="ghost" :class="{ on: !warmup }" @click="warmup = false">{{ t("controls.warmupOff") }}</button>
             </div>
           </div>
-          <button type="button" :disabled="running" @click="runBacktest">{{ running ? t("controls.running") : t("controls.run") }}</button>
+          <button type="button" :disabled="running || !canRun" data-testid="run-backtest" @click="runBacktest">{{ running ? t("controls.running") : t("controls.run") }}</button>
           <div>
             <span class="note">{{ t("controls.fill") }}</span>
             <div class="choices">
@@ -437,8 +707,8 @@ watch(shown, (value) => {
             </select>
           </label>
         </div>
-        <p class="note">{{ shown.vwap === "causal" ? t("chart.vwapCausal") : t("chart.vwapStored") }}</p>
-        <p v-if="shown.showLevels" class="note">{{ t("chart.levelNote") }}</p>
+        <p class="note">{{ vwapCaption }}</p>
+        <p v-if="shown.showLevels" class="note">{{ t("chart.levelNote", { stop: levelPct(shown.rules?.stop ?? locked?.stop), target: levelPct(shown.rules?.target ?? locked?.target) }) }}</p>
         <PriceChart :bars="bars" :trades="shown.trades" :day="day" :vwap="shown.vwap" :show-levels="shown.showLevels" />
       </section>
 
@@ -451,8 +721,8 @@ watch(shown, (value) => {
         <h2>{{ t("diag.title") }}</h2>
         <p class="note">{{ t("diag.intro") }}</p>
         <h3>{{ t("diag.fees") }}</h3>
-        <p class="note">{{ shown.official || shown.blackout !== "none" ? t("diag.thisRun") : t("diag.sameRun") }}</p>
-        <div v-if="!shown.official" class="cards">
+        <p class="note">{{ shown.official || shown.blackout !== "none" || view === "run" ? t("diag.thisRun") : t("diag.sameRun") }}</p>
+        <div v-if="shown.feeGrid" class="cards">
           <div v-for="row in shown.feeGrid" :key="row.key" class="metric">
             <span>{{ Number(row.cost_pct).toFixed(2) }}% · {{ shown.fill }}</span>
             <strong :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</strong>
@@ -461,7 +731,58 @@ watch(shown, (value) => {
         </div>
         <h3>{{ t("diag.stopClose") }}</h3>
         <p class="note">{{ t("diag.stopCloseNote") }}</p>
-        <p v-if="current" class="note">{{ t("diag.differs") }}: {{ current.exit_price_differs }} / {{ current.trade_count }}</p>
+        <p v-if="activePayload?.shape === 'corrected'" class="note">{{ t("diag.differs") }}: {{ activePayload.exit_price_differs }} / {{ activePayload.trade_count }}</p>
+        <h3>{{ t("rules.pairTitle") }}</h3>
+        <p class="note">{{ t("rules.pairLocked") }} {{ t("rules.correctedNote") }}</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="left">{{ t("rules.capMode") }}</th>
+                <th>{{ t("overview.trades") }}</th>
+                <th>{{ t("overview.net") }}</th>
+                <th>{{ t("overview.exact") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in lockedCorrectedCaps" :key="row.key">
+                <td class="left">
+                  <span class="badge no">{{ t("notOfficial") }}</span>
+                  {{ t(`rules.cap.${row.cap_mode}`) }}
+                </td>
+                <td>{{ row.trades }}</td>
+                <td :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</td>
+                <td :data-testid="`corrected-cap-${row.cap_mode}`" :class="tone(row.net_pct)">{{ fmtPct(row.net_pct, 4) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <template v-if="runCaps.length">
+          <p class="note">{{ t("rules.pairRun") }} {{ t("rules.pairNote") }}</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="left">{{ t("rules.capMode") }}</th>
+                  <th>{{ t("overview.trades") }}</th>
+                  <th>{{ t("overview.net") }}</th>
+                  <th>{{ t("overview.exact") }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in runCaps" :key="row.key">
+                  <td class="left">
+                    <span class="badge" :class="row.official ? 'ok' : 'no'">{{ row.official ? t("official") : t("notOfficial") }}</span>
+                    {{ t(`rules.cap.${row.cap_mode}`) }}
+                  </td>
+                  <td>{{ row.trades }}</td>
+                  <td :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</td>
+                  <td :class="tone(row.net_pct)">{{ fmtPct(row.net_pct, 4) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
         <h3>{{ t("diag.caps") }}</h3>
         <p class="note">{{ t("diag.capsNote") }}</p>
         <h3>{{ t("diag.capVariants") }}</h3>
@@ -501,14 +822,14 @@ watch(shown, (value) => {
         </label>
         <p v-if="capError" class="note neg">{{ capError }}</p>
         <CapChart :series="capSeries" />
-        <template v-if="current">
+        <template v-if="activePayload?.regime">
           <h3>{{ t("diag.regime") }}</h3>
           <p class="note">{{ t("diag.regimeNote") }}</p>
           <div class="table-wrap">
             <table>
               <thead><tr><th class="left">{{ t("diag.regime") }}</th><th>{{ t("overview.trades") }}</th><th>{{ t("overview.net") }}</th></tr></thead>
               <tbody>
-                <tr v-for="row in current.regime" :key="row.regime">
+                <tr v-for="row in activePayload.regime" :key="row.regime">
                   <td class="left">{{ row.regime }}</td>
                   <td>{{ row.trades }}</td>
                   <td :class="tone(row.net_pct)">{{ fmtPct(row.net_pct, 4) }}</td>
@@ -519,10 +840,10 @@ watch(shown, (value) => {
           <h3>{{ t("diag.split") }}</h3>
           <p class="note">{{ t("diag.splitNote") }}</p>
           <p class="note">
-            {{ t("diag.train") }} {{ current.split.train_dates[0] }} – {{ current.split.train_dates.at(-1) }}:
-            {{ current.split.train_trades }}, {{ fmtPct(current.split.train_net_pct, 4) }}.
-            {{ t("diag.test") }} {{ current.split.test_dates[0] }} – {{ current.split.test_dates.at(-1) }}:
-            {{ current.split.test_trades }}, {{ fmtPct(current.split.test_net_pct, 4) }}.
+            {{ t("diag.train") }} {{ activePayload.split.train_dates[0] }} – {{ activePayload.split.train_dates.at(-1) }}:
+            {{ activePayload.split.train_trades }}, {{ fmtPct(activePayload.split.train_net_pct, 4) }}.
+            {{ t("diag.test") }} {{ activePayload.split.test_dates[0] }} – {{ activePayload.split.test_dates.at(-1) }}:
+            {{ activePayload.split.test_trades }}, {{ fmtPct(activePayload.split.test_net_pct, 4) }}.
           </p>
         </template>
       </section>

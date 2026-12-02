@@ -9,6 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import service
+from engine.constants import CAP_MULTIPLE, HOLD_BARS, STOP, TARGET, THRESH_FLOOR
+from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
 
 
 def fail(message: str) -> None:
@@ -144,6 +146,132 @@ def main() -> None:
     )
     if "3.91" in blob or "+3.91" in blob:
         fail("prefilter figure leaked into adapter labels")
+
+    rules = workspace["constants"]["rules"]
+    if rules["stop"] != STOP or rules["target"] != TARGET or rules["hold"] != HOLD_BARS:
+        fail(f"page defaults drifted from the engine {rules}")
+    if rules["threshold"] != THRESH_FLOOR or rules["cap_multiple"] != CAP_MULTIPLE:
+        fail(f"threshold or cap multiple drifted {rules}")
+    if rules["legacy_cap_mode"] != CAP_SAME_SESSION or rules["corrected_cap_mode"] != CAP_EXPANDING:
+        fail(f"cap defaults drifted {rules}")
+    if list(rules["cap_modes"]) != list(CAP_MODES) or "prior_day" in rules["cap_modes"]:
+        fail(f"cap modes {rules['cap_modes']}")
+    if workspace["constants"]["stop"] != STOP or workspace["constants"]["hold"] != HOLD_BARS:
+        fail("flat constants drifted")
+
+    def modes_of(pair):
+        return {row["cap_mode"]: row for row in pair["modes"]}
+
+    legacy_pair = modes_of(none["cap_rerun"])
+    if legacy_pair["same_session"]["official"] is not True or legacy_pair["same_session"]["trades"] != 56:
+        fail(f"legacy same_session cap {legacy_pair['same_session']}")
+    if legacy_pair["same_session"]["net_pct_2dp"] != 0.03 or legacy_pair["same_session"]["net_pct"] != none["summary"]["net_pct"]:
+        fail(f"legacy same_session net {legacy_pair['same_session']}")
+    expanding = legacy_pair["expanding"]
+    if expanding["official"] is not False or expanding["role"] != "diagnostic":
+        fail("legacy expanding labeled official")
+    if expanding["trades"] == 56 and expanding["net_pct_2dp"] == 0.03:
+        fail("legacy expanding matched the official book")
+    if expanding["trades"] != 55 or expanding["net_pct_2dp"] != 2.25:
+        fail(f"legacy expanding wiring {expanding}")
+    if none["cap_rerun"]["official"] is not False or none["cap_rerun"]["source"] != "engine.legacy.rerun_cap_modes":
+        fail("legacy cap pair source")
+
+    handover_pair = modes_of(handover["cap_rerun"])
+    if handover_pair["same_session"]["official"] is not True or handover_pair["same_session"]["trades"] != 38:
+        fail(f"handover same_session {handover_pair['same_session']}")
+    if handover_pair["same_session"]["net_pct_2dp"] != 0.37:
+        fail(f"handover same_session net {handover_pair['same_session']}")
+    if handover_pair["expanding"]["official"] is not False or handover_pair["expanding"]["trades"] == 38 and handover_pair["expanding"]["net_pct_2dp"] == 0.37:
+        fail(f"handover expanding looked official {handover_pair['expanding']}")
+
+    corrected_pair = modes_of(diagnostic["cap_rerun"])
+    if corrected_pair["expanding"]["official"] is not False or corrected_pair["expanding"]["trades"] != 55:
+        fail(f"corrected expanding {corrected_pair['expanding']}")
+    if corrected_pair["expanding"]["net_pct_2dp"] != 3.19:
+        fail(f"corrected expanding net {corrected_pair['expanding']}")
+    same_corrected = corrected_pair["same_session"]
+    if same_corrected["official"] is not False or same_corrected["role"] != "diagnostic":
+        fail("corrected same_session labeled official")
+    if same_corrected["net_pct_2dp"] == 0.03 or same_corrected["trades"] == 56 and same_corrected["net_pct_2dp"] == 0.03:
+        fail("corrected same_session was presented as the official book")
+    if diagnostic["cap_rerun"]["source"] != "engine.backtest.rerun_cap_modes":
+        fail(diagnostic["cap_rerun"]["source"])
+    if diagnostic["rules"]["locked"] is not True or diagnostic["rules"]["cap_mode"] != CAP_EXPANDING:
+        fail(f"diagnostic rules {diagnostic['rules']}")
+    if diagnostic["breaker"] != "off":
+        fail("breaker was wired")
+
+    explicit = service.run_request(
+        {
+            "blackout": "none",
+            "enforce_warmup": True,
+            "book": "corrected",
+            "stop": STOP,
+            "target": TARGET,
+            "hold": HOLD_BARS,
+            "threshold": THRESH_FLOOR,
+            "cap_mode": CAP_EXPANDING,
+            "cap_multiple": CAP_MULTIPLE,
+        }
+    )
+    if explicit["official"] or explicit["trade_count"] != 55 or explicit["rules"]["locked"] is not True:
+        fail(f"explicit locked corrected {explicit['trade_count']} {explicit['rules']}")
+    if explicit["rules"]["deviations"]:
+        fail(f"locked values counted as deviations {explicit['rules']['deviations']}")
+    explicit_nets = [row["net_stop_by_cost"]["0.0003"] for row in explicit["trades"]]
+    diagnostic_nets = [row["net_stop_by_cost"]["0.0003"] for row in diagnostic["trades"]]
+    if explicit_nets != diagnostic_nets:
+        fail("explicit locked kwargs moved the corrected book")
+
+    legacy_locked = service.run_request(
+        {
+            "book": "legacy",
+            "blackout": "none",
+            "stop": STOP,
+            "target": TARGET,
+            "hold": HOLD_BARS,
+            "threshold": THRESH_FLOOR,
+            "cap_mode": CAP_SAME_SESSION,
+        }
+    )
+    if legacy_locked["official"] is not True or legacy_locked["summary"]["trades"] != 56:
+        fail(f"legacy locked run {legacy_locked.get('summary')}")
+    if legacy_locked["summary"]["net_pct_2dp"] != 0.03 or legacy_locked["replay_matches_file"] is not True:
+        fail("legacy locked run left the official file")
+    if legacy_locked["rules"]["locked"] is not True:
+        fail(legacy_locked["rules"])
+
+    legacy_expanding = service.run_request({"book": "legacy", "blackout": "none", "cap_mode": CAP_EXPANDING})
+    if legacy_expanding["official"] is not False or legacy_expanding["summary"]["net_pct_2dp"] == 0.03 and legacy_expanding["summary"]["trades"] == 56:
+        fail(f"expanding legacy run looked official {legacy_expanding['summary']}")
+    if legacy_expanding["chart_vwap"] != "expanding_legacy":
+        fail(legacy_expanding["chart_vwap"])
+
+    one_change = service.run_request({"book": "legacy", "blackout": "handover", "hold": HOLD_BARS + 1})
+    if one_change["official"] is not False or one_change["rules"]["deviations"] != ["hold"]:
+        fail(f"one-parameter rerun {one_change['rules']} official={one_change['official']}")
+    if one_change["rules"]["cap_mode"] != CAP_SAME_SESSION or one_change["rules"]["stop"] != STOP:
+        fail("one-parameter rerun moved a field that was left at the default")
+
+    for label, body in (
+        ("two parameters", {"stop": STOP * 2, "target": TARGET * 2}),
+        ("prior_day", {"cap_mode": "prior_day"}),
+        ("borrow", {"borrow_annual": 0.01}),
+        ("breaker", {"breaker": {"daily_loss": 0.01}}),
+        ("cap sweep", {"cap_multiple": 1}),
+        ("bad stop", {"stop": 0}),
+        ("bad hold", {"hold": 0}),
+    ):
+        try:
+            service.run_request(body)
+        except ValueError:
+            continue
+        fail(f"{label} was accepted")
+
+    capped = service.run_request({"book": "corrected", "cap_multiple": CAP_MULTIPLE})
+    if not capped["rules"]["locked"] or capped["trade_count"] != 55:
+        fail("engine-default cap_multiple was treated as a sweep")
 
     print("adapter check ok")
     print(

@@ -56,6 +56,7 @@ const { t } = useI18n();
         <em>{{ fmtNum(model.firstOpen, 2) }} → {{ fmtNum(model.lastClose, 2) }}</em>
       </div>
     </div>
+    <p v-if="model.banner" class="note">{{ model.banner }}</p>
     <p class="note">{{ t("overview.note") }} {{ t("overview.winNote") }} {{ t("sample.buyHoldNote") }}</p>
     <p v-if="model.matches" class="note">{{ t("overview.matches") }}</p>
     <p v-if="model.feeChangesWin" class="note">{{ t("overview.feeWin") }}</p>
