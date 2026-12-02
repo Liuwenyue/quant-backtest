@@ -1,0 +1,18 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Environment and credential files — never commit
+.env
+.env.*
+credentials.json
+credentials.yml
+credentials.yaml
+*.pem
+*.key
+id_rsa
+id_rsa.pub
