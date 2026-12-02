@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from engine.backtest import run
 from engine.constants import COST_GRID, ORIGINAL_BLACKOUT, SESSION_BLACKOUT
-from engine.costs import commission_grid
-from engine.data import TRADES_BLACKOUT, TRADES_NO_BLACKOUT, load_bars, load_trades, trade_summary
+from engine.costs import sensitivity_from_gross_percent
+from engine.data import (
+    TRADES_BLACKOUT,
+    TRADES_NO_BLACKOUT,
+    load_bars,
+    load_trades,
+    trade_summary,
+)
+from engine.diagnostics import cap_diagnostics
 from engine.evaluate import by_regime, chronological_split
 
 
@@ -13,37 +20,60 @@ def _pct(x: float) -> str:
     return f"{100.0 * x:.4f}%"
 
 
+def _print_grid(title: str, gross_pct: float, n: int) -> None:
+    print(title)
+    for rate, total in sensitivity_from_gross_percent(gross_pct, n, COST_GRID).items():
+        print(f"  {100 * rate:.2f}% per side -> {total:.3f}%")
+
+
 def main() -> None:
     bars = load_bars()
     official = trade_summary(load_trades(TRADES_NO_BLACKOUT))
     official_bo = trade_summary(load_trades(TRADES_BLACKOUT))
-    corrected = run(bars)
-    gross = corrected["gross_stop"].tolist()
-    grid = commission_grid(gross, COST_GRID)
+    locked = load_trades(TRADES_NO_BLACKOUT)
+    aaoi_csv = load_trades("AAOI_v2_trades.csv")
     print("Educational sample only. Not a trading signal and not a forecast.")
     print(
-        f"Bundled v3 close-stop, no blackout: {official['trades']} trades, "
+        f"Locked baseline, v3 close-stop, no blackout: {official['trades']} trades, "
         f"sum of stored net_pct {official['total_net_pct']:.3f}"
     )
     print(
-        f"Bundled v3 close-stop, handover blackout: {official_bo['trades']} trades, "
+        f"Locked baseline, v3 close-stop, handover blackout: {official_bo['trades']} trades, "
         f"sum of stored net_pct {official_bo['total_net_pct']:.3f}"
     )
-    print(
-        "Those two sums are the locked baseline. They use a same-day volume cap "
-        "and close-based stops. They are not comparable to the corrected rows below."
+    print("Those two sums use a same-day volume cap and close-based stops. They stay the baseline.")
+    _print_grid(
+        "Cost sensitivity on the locked 56-trade gross (same trades, not a new rule):",
+        float(locked["gross_pct"].sum()),
+        len(locked),
     )
     print(
-        f"Corrected engine, no blackout, fill at stop, 0.03% per side: "
-        f"{len(corrected)} trades, sum of net returns {_pct(corrected['net_stop'].sum())}"
+        "AAOI v2 trade file sums to "
+        f"{aaoi_csv['net_pct'].sum():.3f}% over {len(aaoi_csv)} trades. "
+        "Replaying v2 on the bundled AAOI_1m_bars.csv does not reproduce that file. "
+        "The CSV is not a replay of the bars that are in the package."
     )
+    _print_grid(
+        "AAOI v2 file, commission only, no borrow (the rate is not locked):",
+        float(aaoi_csv["gross_pct"].sum()),
+        len(aaoi_csv),
+    )
+    raw = load_bars("NVDA_v2_expanded_bars.csv")
+    diag = cap_diagnostics(raw)
+    exp_net = float(f"{diag['expanding']['net_pct'].sum():.2f}")
     print(
-        f"Same trades, fill at close: {_pct(corrected['net_close'].sum())}. "
-        "A close can be past the stop when the bar gaps or trades through it."
+        "Diagnostic only, not a baseline and not an optimization result: "
+        f"the old close-stop loop with an expanding-median cap is {exp_net:.2f}% "
+        f"({len(diag['expanding'])} trades). The locked figure remains +0.03%."
     )
-    print("Commission sensitivity (one way, same gross stop-fills, not a search):")
-    for rate, total in grid.items():
-        print(f"  {100 * rate:.2f}% per side -> {_pct(total)}")
+    corrected = run(bars)
+    print(
+        "Corrected mechanics on this one sample (causal cap, isolated spike, "
+        "entry-bar high/low stops, early-close window) are not a replacement baseline: "
+        f"{len(corrected)} trades, stop-fill sum {_pct(corrected['net_stop'].sum())}, "
+        f"close-fill sum {_pct(corrected['net_close'].sum())} at 0.03% per side."
+    )
+    print("A close can be past the stop when the bar gaps or trades through it.")
     print("Session-calendar blackout keeps 2026-11-17 (earnings were after the close):")
     session = run(bars, blackout=set(SESSION_BLACKOUT))
     print(f"  {len(session)} trades, sum of net returns {_pct(session['net_stop'].sum())}")

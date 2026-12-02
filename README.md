@@ -13,7 +13,7 @@ python3 -m venv .venv
 .venv/bin/python -m engine.report
 ```
 
-`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+`pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's `engine` directory (the package with `backtest.py`, `fills.py`, `clean.py`, `costs.py`, and `orders.py`). Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
 
 ## What can be compared with the handover
 
@@ -24,12 +24,14 @@ On `NVDA_v3_clean_bars.csv`, the old close-stop loop in `engine/legacy.py` repro
 | v3 clean, no blackout | 56 | **+0.03%** |
 | v3 clean, handover blackout | 38 | **+0.37%** |
 
-Those two numbers use a same-day full-session volume cap and stops checked on the close. They are the baseline. The other bundled files are the earlier record: v1 NVDA 0.40% is −8.30% (127 trades), AAOI v1 is −40.24% (141), NVDA v1 at 0.80% is −4.75% (61), v2 NVDA is +0.17% (24), v2 AAOI is −5.90% (24).
+Those two numbers use a same-day full-session volume cap and stops checked on the close. They are the baseline. The other bundled files that do replay from the bars in the package are: v1 NVDA 0.40% −8.30% (127 trades), AAOI v1 −40.24% (141), NVDA v1 at 0.80% −4.75% (61), v2 NVDA +0.17% (24, from `nvda_1m_bars.csv`).
 
 ## What is not comparable
 
 - `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
 - The first expanded v2 print (−3.58%) and the polluted blackout print (−0.52%) were discarded in `HANDOVER.md` because Yahoo volume changed between downloads. Do not cite them.
+- Swapping only the volume cap inside the old close-stop loop, on `NVDA_v2_expanded_bars.csv`, prints about **+2.25%** (55 trades, win rate about 54.5%). That is a diagnostic that the locked +0.03% uses a full-session median. It is not a new baseline and it is not an optimization result. The same diagnostic with no cap is −1.26% (55 trades).
+- `AAOI_v2_trades.csv` sums to **−5.901%** (24 trades, win rate 33.3%). Replaying the same v2 rules on the only AAOI bars in the package, `AAOI_1m_bars.csv`, yields **−2.733%**: 21 trades match, 3 appear only in the replay, 3 appear only in the file, and 3 shared trades have a different net. There is no contemporaneous AAOI v2 bar file in the package, so −5.901% is not reproducible from the bundled bars. The rules are not retuned to force that number.
 - The corrected engine below changes the volume cap and the fill. Its sums are not a revision of +0.03%.
 - Yahoo full-market volume and Alpaca IEX volume are different tapes. The engine refuses a frame that mixes `feed=yahoo` with `feed=iex`.
 
@@ -45,7 +47,7 @@ The mechanics that were not causal are:
 - 2026-11-27 ends at 13:00 ET. The signal window ends at 12:30 that day, not 15:30.
 - One-way commission is reported at 0.03%, 0.05%, and 0.10%. Borrow is not in the net. The parameter exists and rejects any non-zero rate.
 
-On this one sample, with a causal cap, isolated spike, and stop-or-gap fills, the no-blackout book is 55 trades and the sum of per-trade nets is about **+3.19%** at 0.03% per side, **+0.99%** at 0.05%, and **−4.51%** at 0.10%. The close-fill sum is about +3.32%. The sign is not stable across the commission grid. That is a statement about costs, not a claim of an edge.
+On this one sample, with a causal cap, isolated spike, and stop-or-gap fills together, the no-blackout book is 55 trades and the sum of per-trade nets is about **+3.19%** at 0.03% per side, **+0.99%** at 0.05%, and **−4.51%** at 0.10%. The close-fill sum is about +3.32%. That combined path is not the +2.25% cap-only diagnostic, and it is not a new baseline. The sign is not stable across the commission grid. That is a statement about costs, not a claim of an edge. The locked cost table on the original 56-trade gross is +0.034% / −2.206% / −7.806% at those three rates.
 
 Regime labels (session open to session close, ±1%) are applied after the session. They do not filter entries. Up, down, and range days are all in the file. A chronological split keeps the first 10 sessions as the period where the rules were already fixed and reports the later 9 sessions once. Rules are not refit on the later part. One split is not confirmation.
 

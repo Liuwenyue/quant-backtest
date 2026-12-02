@@ -19,3 +19,15 @@ def net_of_commission(gross: float, cost_per_side: float = COST_PER_SIDE, borrow
 def commission_grid(gross_returns: list[float], rates: tuple[float, ...] = COST_GRID) -> dict[float, float]:
     """Same gross trades, three one-way commission rates. Trade count does not change."""
     return {rate: float(sum(net_of_commission(g, rate) for g in gross_returns)) for rate in rates}
+
+
+def sensitivity_from_gross_percent(
+    gross_pct_sum: float,
+    n_trades: int,
+    rates: tuple[float, ...] = COST_GRID,
+) -> dict[float, float]:
+    """Net percent = gross percent − n × 2 × one-way rate × 100.
+
+    This rescales costs on a fixed trade list. It does not change entries.
+    """
+    return {rate: gross_pct_sum - n_trades * 2.0 * rate * 100.0 for rate in rates}

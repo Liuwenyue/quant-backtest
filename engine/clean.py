@@ -77,10 +77,13 @@ def flag_revert_spikes(
         if len(pos) < 3:
             continue
         med = expanding_median(raw[pos])
+        opens = df["open"].to_numpy(dtype=float)
         for k in range(1, len(pos) - 1):
             i = pos[k]
             prev = close[pos[k - 1]]
-            nxt = close[pos[k + 1]]
+            # The dirty print is judged by whether the next bar's open gives it back.
+            # A volume cap will not see this: the bundled example prints near the median.
+            nxt = opens[pos[k + 1]]
             now = close[i]
             if prev == 0 or not np.isfinite(prev):
                 continue
