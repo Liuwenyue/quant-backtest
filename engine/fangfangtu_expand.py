@@ -13,35 +13,13 @@ import numpy as np
 import pandas as pd
 
 from engine.calendar import nyse
-from engine.fangfangtu import FIELDS, metrics, replay_day
+from engine.fangfangtu import DEFAULT_SYMBOLS, FIELDS, metrics, replay_day
 
 HISTORY_URL = (
     "https://huggingface.co/datasets/deerfieldgreen/stk-intraday-data-1min/resolve/"
     "74b119ab35207c5cf2e520a9fea83469ce8c6381/data/train-00000-of-00001.parquet"
 )
 HISTORY_SHA = "7405daae5d8637ad7be7d540b798e8ae9636ae957d99befc30fdb1a40ca1fdb4"
-RECENT = [
-    "NVDA",
-    "AAOI",
-    "SPY",
-    "QQQ",
-    "IWM",
-    "DIA",
-    "AAPL",
-    "MSFT",
-    "AMZN",
-    "META",
-    "GOOGL",
-    "TSLA",
-    "AMD",
-    "AVGO",
-    "QCOM",
-    "NFLX",
-    "INTC",
-    "MU",
-    "JPM",
-    "XOM",
-]
 PRICE = ["open", "high", "low", "close"]
 SPLITS = {
     "NVDA": ("2024-06-10", 10),
@@ -286,14 +264,14 @@ def historical(cache):
     q.columns = pd.MultiIndex.from_tuples([ast.literal_eval(c) for c in q.columns])
     q.index = q.pop(("date", ""))
     q = q.sort_index()
-    for s in q.columns.get_level_values(0).unique():
+    for s in DEFAULT_SYMBOLS:
         yield s, restore(s, q[s])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
-    parser.add_argument("--out", type=Path, default=Path("results/fft-expanded"))
+    parser.add_argument("--out", type=Path, default=Path("results/fft-tech"))
     parser.add_argument(
         "--panel", choices=["history", "recent", "both"], default="history"
     )
@@ -310,7 +288,7 @@ if __name__ == "__main__":
         manifest = {}
         analyze(
             "recent",
-            ((s, yahoo(args.cache, s, manifest)) for s in RECENT),
+            ((s, yahoo(args.cache, s, manifest)) for s in DEFAULT_SYMBOLS),
             grid("2026-11-30", "2026-12-17"),
             args.out,
         )

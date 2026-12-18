@@ -4,12 +4,23 @@
 
 按《踏上交易之路》第 5 课[03:33 的突破示例](https://www.youtube.com/watch?v=V0za4BdLtE0&t=213s)和[04:08 的反手说明](https://www.youtube.com/watch?v=V0za4BdLtE0&t=248s)整理。依据公开中文转写，原片音画尚未全程复核。讲者用这个例子讨论仓位与连续亏损。本次只测试这一条规则。
 
-## 复现
+## 默认股票池与复现
 
-在仓库根目录，按 README 安装依赖并激活虚拟环境后执行以下命令。数据使用仓库中的两个 Yahoo 快照，无需接入券商。
+默认股票池为 NVDA、AAPL、GOOGL。谷歌只选一个股类，三只股票每日等权。交易规则、数据源和费用与扩样回测相同。2022-08-02 至 2024-08-19 的 7,097 笔交易组合扣费后为 −80.35%，2026-11-30 至 2026-12-17 的 182 笔为 −1.34%。两段行情分别按日复利，均复用已有样本。
+
+在仓库根目录安装 README 所列依赖并激活虚拟环境后运行以下命令。三股输出位于 results/fft-tech。近期组使用 --panel recent，Yahoo 分钟数据过期后需要本地缓存。
 
 ~~~sh
-python -m engine.fangfangtu --out results/fangfangtu
+python -m pip install pyarrow==20.0.0
+python -m engine.fangfangtu_expand --panel history
+~~~
+
+## 旧快照存档
+
+以下旧报告保留原始统计。仓库自带的快照只有 NVDA 属于当前股票池，以下命令仅运行 NVDA。
+
+~~~sh
+python -m engine.fangfangtu --out results/fft-tech-bundled
 python -m pytest
 ~~~
 
@@ -41,4 +52,4 @@ NVDA 前 10 日净合计 −0.24%，后 9 日 +7.10%。多单 −6.51%，空单 
 
 ## Reproduction notes
 
-The CLI above replays the prior ten completed five-minute bars on the bundled NVDA and AAOI minute snapshots. Stops are at the next whole cent outside the range. The first election is possible at 10:20 New York time. An adverse gap fills at the open. Opposite signals reverse, and the last regular minute closes the position. Each fill costs 3 bps. The tables sum simple returns and measure drawdown at closed trades in percentage points. Both samples turn negative under one cent of adverse slippage per fill and removal of the largest winning trade. The samples overlap and are too short to establish robustness.
+The archived study used both bundled snapshots. The bundled CLI now selects NVDA only. The expanded CLI selects NVDA, AAPL and GOOGL. Stops are at the next whole cent outside the range. The first election is possible at 10:20 New York time. An adverse gap fills at the open. Opposite signals reverse, and the last regular minute closes the position. Each fill costs 3 bps. The tables sum simple returns and measure drawdown at closed trades in percentage points. Both samples turn negative under one cent of adverse slippage per fill and removal of the largest winning trade. The samples overlap and are too short to establish robustness.

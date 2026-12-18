@@ -16,7 +16,10 @@ from engine.data import BARS_V3, load_bars
 from engine.snapshot import assert_snapshot_identity
 from engine.stress import adverse_gross
 
+DEFAULT_SYMBOLS = ("NVDA", "AAPL", "GOOGL")
+# Keep archived data accessible to the original snapshot regression tests.
 SOURCES = {"NVDA": BARS_V3, "AAOI": "AAOI_1m_bars.csv"}
+BUNDLED_SYMBOLS = tuple(s for s in DEFAULT_SYMBOLS if s in SOURCES)
 WINDOW = 10 * 5
 FIELDS = [
     "date",
@@ -197,5 +200,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="write summary, daily and trade CSVs (returns in decimals)")
     args = parser.parse_args()
-    for ticker in SOURCES:
+    for ticker in BUNDLED_SYMBOLS:
         report(ticker, args.out)

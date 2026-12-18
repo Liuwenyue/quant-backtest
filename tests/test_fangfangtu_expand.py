@@ -1,6 +1,7 @@
 import pandas as pd
 import pytest
 
+from engine.fangfangtu import BUNDLED_SYMBOLS, DEFAULT_SYMBOLS
 from engine.fangfangtu_expand import (
     PRICE,
     analyze,
@@ -9,6 +10,11 @@ from engine.fangfangtu_expand import (
     restore,
     valid_days,
 )
+
+
+def test_default_tech_universe():
+    assert DEFAULT_SYMBOLS == ("NVDA", "AAPL", "GOOGL")
+    assert BUNDLED_SYMBOLS == ("NVDA",)
 
 
 def test_calendar_excludes_holidays_and_close_print():

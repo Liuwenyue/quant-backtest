@@ -41,6 +41,8 @@
 
 ## 复现与输出
 
+本文为旧股票池存档，复现下方命令的原始结果请使用提交 6e6a7f3。当前版本默认仅运行 [NVDA、AAPL、GOOGL](fangfangtu.md)，输出到 results/fft-tech。
+
 [历史每日净值](fangfangtu-results/history_portfolio.csv) · [近期每日净值](fangfangtu-results/recent_portfolio.csv) · [各股汇总、数据覆盖率与文件校验值](fangfangtu-results/)
 
 在已按 README 配置的虚拟环境中执行。macOS 或 Linux 需要可用的 curl。历史组首次下载约 115 MB，自动核对 SHA-256。近期组的 Yahoo 分钟接口存在滚动保留期限，过期后需使用本次本地缓存，原始行情未上传 GitHub。

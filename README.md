@@ -12,7 +12,7 @@ This is an educational backtest about probability and risk. It is not investment
 
 The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](docs/OPTIMIZATION_PLAN.md) ([简体中文](docs/OPTIMIZATION_PLAN.zh.md)).
 
-[Ten-bar stop-and-reverse study](docs/fangfangtu.md) runs independently with `python -m engine.fangfangtu --out results/fangfangtu`.
+[Ten-bar stop-and-reverse study](docs/fangfangtu.md) defaults to NVDA, AAPL and GOOGL. Install `pyarrow==20.0.0` and run `python -m engine.fangfangtu_expand --panel history`.
 
 ## Run
 
