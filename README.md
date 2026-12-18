@@ -14,6 +14,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [Ten-bar stop-and-reverse study](docs/fangfangtu.md) defaults to NVDA, AAPL and GOOGL. Install `pyarrow==20.0.0` and run `python -m engine.fangfangtu_expand --panel history`.
 
+[Six strategies and per-stock results](docs/fangfangtu-versions.md) · Run `python -m engine.fangfangtu_compare --panel history`.
+
 ## Run
 
 ```bash

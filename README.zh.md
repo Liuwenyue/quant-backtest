@@ -14,6 +14,8 @@
 
 [方方土策略](docs/fangfangtu.md) 默认只回测 NVDA、AAPL 和 GOOGL。安装 `pyarrow==20.0.0` 后运行 `python -m engine.fangfangtu_expand --panel history`。
 
+[六版策略回测和单股结果](docs/fangfangtu-versions.md) · 运行 `python -m engine.fangfangtu_compare --panel history`。
+
 ## 怎么跑
 
 ```bash
