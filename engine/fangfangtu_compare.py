@@ -1,4 +1,4 @@
-"""Compare price action rules on the same two frozen tech panels."""
+"""Compare price action rules on the same frozen tech panels."""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ import pandas as pd
 
 from engine import fangfangtu_context as background
 from engine import fangfangtu_exits
+from engine.calendar import nyse
 from engine.fangfangtu import DEFAULT_SYMBOLS
 from engine.fangfangtu_expand import (
     HISTORY_SHA,
+    NY,
+    PRICE,
+    fetch,
     grid,
     historical,
     portfolio_curve,
@@ -24,13 +28,16 @@ from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
 
 
-def evaluate(frames, calendar, *, journal=None, decisions=None, exits=False):
+def evaluate(
+    frames, calendar, *, journal=None, decisions=None, exits=False, dynamic=False
+):
     versions = TIMED if journal is not None else VERSIONS
     if decisions is not None:
         if journal is None:
             raise ValueError("context mode requires a journal")
         versions = fangfangtu_exits.EXITS if exits else background.CONTEXT
-        strategy = fangfangtu_exits if exits else background
+        if dynamic:
+            versions = fangfangtu_exits.DYNAMIC
     days = []
     records = []
     omitted = []
@@ -41,7 +48,9 @@ def evaluate(frames, calendar, *, journal=None, decisions=None, exits=False):
         seen.add(symbol)
         previous = None
         valid_count = 0
-        for day, rows, reason in valid_days(frame, calendar):
+        for day, rows, reason, reset in session_rows(frame, calendar):
+            if reset:
+                previous = None
             if reason:
                 previous = None
                 omitted.append([symbol, day, reason])
@@ -56,9 +65,11 @@ def evaluate(frames, calendar, *, journal=None, decisions=None, exits=False):
                     deals, alternative, ambiguous, log = timed_replay(day, rows)
                 else:
                     levels = background.prior_range(previous, symbol, day)
-                    deals, alternative, ambiguous, log, details = strategy.replay(
-                        rows, levels
-                    )
+                    if exits or dynamic:
+                        result = fangfangtu_exits.replay(rows, levels, dynamic=dynamic)
+                    else:
+                        result = background.replay(rows, levels)
+                    deals, alternative, ambiguous, log, details = result
                     decisions.extend(dict(r, symbol=symbol, date=day) for r in details)
                     previous = rows
                 journal.extend(dict(r, symbol=symbol, date=day) for r in log)
@@ -125,12 +136,65 @@ def summarize(trades, daily, calendar, versions=VERSIONS):
     return pd.DataFrame(stats), pd.concat(curves, ignore_index=True)
 
 
-def load_panel(panel, cache):
+VALIDATION_URL = (
+    "https://huggingface.co/datasets/sujalgawas/trade-1min-stock-5-yrs/resolve/"
+    "d9a6948f2297ca2b1b3ab030f067faa19e3cbb26/data/train-00000-of-00002.parquet"
+)
+VALIDATION_SHA = "042eb7e11d2efc5029bbc721dc10537530c11ba0ffc3bd9a9e0bbb4f35bc87ed"
+
+
+def session_rows(frame, calendar):
+    """An omitted exchange session breaks the chain of previous-day levels."""
+    last = None
+    for day, rows, reason in valid_days(frame, calendar):
+        reset = last is None or nyse().previous_session(day).date().isoformat() != last
+        yield day, rows, reason, reset
+        last = None if reason else day
+
+
+def common_sessions(frames, calendar):
+    """Retrospective complete-case diagnostic only, never a live trading filter."""
+    coverage = pd.DataFrame(index=pd.Index(calendar, name="date"))
+    coverage["minutes"] = [len(idx) for idx in calendar.values()]
+    included = set(calendar)
+    for symbol, frame in frames:
+        for day, _, reason in valid_days(frame, calendar):
+            if reason:
+                included.discard(day)
+        coverage[symbol + "_missing"] = [
+            (frame.index.get_indexer(idx) < 0).sum() for idx in calendar.values()
+        ]
+    coverage["included"] = coverage.index.isin(included)
+    if not included:
+        raise ValueError("No common complete sessions")
+    return {d: idx for d, idx in calendar.items() if d in included}, coverage
+
+
+def load_panel(panel, cache, out=None):
     if panel == "history":
         calendar = grid("2022-08-02", "2024-08-19")
         frames = historical(cache)
         manifest = {"history.parquet": HISTORY_SHA}
-    else:
+    elif panel == "validation":
+        path = cache / "validation.parquet"
+        if fetch(path, VALIDATION_URL) != VALIDATION_SHA:
+            raise ValueError("Validation snapshot checksum mismatch")
+        manifest = {path.name: VALIDATION_SHA}
+        raw = pd.read_parquet(
+            path,
+            columns=["symbol", "timestamp", *PRICE],
+            filters=[("symbol", "in", list(DEFAULT_SYMBOLS))],
+        )
+        frames = []
+        for symbol in DEFAULT_SYMBOLS:
+            frame = raw[raw.symbol == symbol].set_index("timestamp")[PRICE].sort_index()
+            frame.index = frame.index.tz_convert(NY).tz_localize(None)
+            frames.append((symbol, frame))
+        calendar, coverage = common_sessions(frames, grid("2025-03-28", "2026-09-28"))
+        if out is not None:
+            out.mkdir(exist_ok=True, parents=True)
+            coverage.to_csv(out / "validation_coverage.csv")
+    elif panel == "recent":
         calendar = grid("2026-11-30", "2026-12-17")
         manifest = {}
         frames = [(s, yahoo(cache, s, manifest)) for s in DEFAULT_SYMBOLS]
@@ -141,19 +205,28 @@ def load_panel(panel, cache):
         checks = json.loads(pinned.read_text())
         if any(checks.get(key) != val for key, val in manifest.items()):
             raise ValueError("Yahoo snapshot differs from archived panel")
+    else:
+        raise ValueError("Unknown panel")
     return frames, calendar, manifest
 
 
-def run(panel, cache, out, *, timed=False, context=False, exits=False):
-    context = context or exits
-    frames, calendar, manifest = load_panel(panel, cache)
+def run(panel, cache, out, *, timed=False, context=False, exits=False, dynamic=False):
+    context = context or exits or dynamic
+    frames, calendar, manifest = load_panel(panel, cache, out)
     journal = [] if timed or context else None
     decisions = [] if context else None
     trades, daily, omitted = evaluate(
-        frames, calendar, journal=journal, decisions=decisions, exits=exits
+        frames,
+        calendar,
+        journal=journal,
+        decisions=decisions,
+        exits=exits,
+        dynamic=dynamic,
     )
     versions = background.CONTEXT if context else TIMED if timed else VERSIONS
-    if exits:
+    if dynamic:
+        versions = fangfangtu_exits.DYNAMIC
+    elif exits:
         versions = fangfangtu_exits.EXITS
     summary, curves = summarize(trades, daily, calendar, versions)
     yearly = (1 + curves[["gross", "net", "one_tick"]]).groupby(
@@ -187,11 +260,16 @@ def run(panel, cache, out, *, timed=False, context=False, exits=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--panel", choices=["history", "recent", "both"], default="history"
+        "--panel",
+        choices=["history", "recent", "both", "validation"],
+        default="history",
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dynamic", action="store_true", help="Compare V8 and rolling V9 rules"
+    )
     mode.add_argument("--exits", action="store_true", help="Compare V7 and V8 exits")
     mode.add_argument(
         "--context", action="store_true", help="Compare V6 and V7 context filters"
@@ -200,10 +278,14 @@ if __name__ == "__main__":
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
+    if args.panel == "validation" and not args.dynamic:
+        parser.error("validation is a complete-case diagnostic for --dynamic only")
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-exits"
+            "results/fft-dynamic"
+            if args.dynamic
+            else "results/fft-exits"
             if args.exits
             else "results/fft-context"
             if args.context
@@ -218,4 +300,5 @@ if __name__ == "__main__":
             timed=args.timed,
             context=args.context,
             exits=args.exits,
+            dynamic=args.dynamic,
         )

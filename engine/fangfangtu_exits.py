@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from engine.constants import TICK_SIZE
 from engine.costs import net_of_commission
 from engine.fangfangtu_context import screen
+from engine.fangfangtu_dynamic import DYNAMIC, FILTERED, STAGES, Rolling, cost_screen
 from engine.fangfangtu_patterns import CENT, SCALE, aggregate, outside
 from engine.fangfangtu_timing import oriented_trigger, protective_stop, simulate, submit
 from engine.stress import adverse_gross
@@ -60,17 +61,23 @@ def manage(
     early,
     high_first,
     cross,
+    rolling=None,
 ):
     """Return up to two (minute, raw fill, reason) legs in chronological order."""
     legs = []
     initial = first // 5
     trail = None
     for m in range(first, len(tape)):
+        action = None
         i = m // 5
         if m == first or m % 5 == 0:
             raw, reason = protective_stop(channel[i], side, structure)
             stop = side * raw
-            if plan.trail and i >= initial + 3:
+            if rolling and i > initial:
+                action = rolling.update(
+                    bars[i - 12 : i], side, entry, plan.full, i, initial
+                )
+            if (plan.trail or (rolling and rolling.trail)) and i >= initial + 3:
                 a, b, c = (bar.oriented(side) for bar in bars[i - 3 : i])
                 if b.l < min(a.l, c.l) and c.c > b.h:
                     candidate = outside(b.l, -1)
@@ -84,6 +91,8 @@ def manage(
         if m == first:
             # The stop order has just filled. Ignore all prior extremes.
             path = path[next(j for j, x in enumerate(path) if x >= entry) :]
+        if action:
+            return [*legs, (m, op, reason if side * op <= stop else action)]
         if (
             early
             and m == 5 * (initial + 2)
@@ -103,6 +112,14 @@ def manage(
                 if entry > stop:
                     stop, reason = entry, "breakeven"
             if plan.full is not None and (x > plan.full if cross else x >= plan.full):
+                if rolling and rolling.stage >= 2:
+                    if rolling.touched is None:
+                        rolling.touched = i
+                        if rolling.stage >= 3 and not legs:
+                            legs.append((m, side * plan.full, "level_half"))
+                            if entry > stop:
+                                stop, reason = entry, "breakeven"
+                    continue
                 return [
                     *legs,
                     (
@@ -163,6 +180,7 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
         # A gap beyond a resting target cannot realize a pre-entry gain.
         if plan.full is not None and plan.full <= entry:
             plan = Policy("gap")
+        rolling = Rolling(STAGES[version]) if version in STAGES else None
         legs = manage(
             plan,
             side,
@@ -174,20 +192,49 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             tape,
             early=version != "V8_target",
             high_first=high_first,
-            cross=version == "V8_cross",
+            cross=version in ("V8_cross", "V9_cross"),
+            rolling=rolling,
         )
         trades.append(trade(position, plan, legs, times, side))
+        if rolling:
+            trades[-1].update(
+                rolling.fields(times),
+                half_reason=legs[0][2] if len(legs) == 2 else None,
+            )
         busy_through = legs[-1][0] // 5
     return trades, log
 
 
-def replay(rows, previous):
+def replay(rows, previous, *, dynamic=False):
     bars, tape = aggregate(rows)
     times = rows.time.tolist()
     selected, channel, decisions = screen(bars, times, previous)
     deals, alternative, ambiguous, journal = {}, {}, {}, []
-    for v in EXITS:
-        args = v, selected["V7"], channel, bars, tape, times, decisions
+    versions = DYNAMIC if dynamic else EXITS
+    candidates = selected["V7"]
+    filtered = {}
+    if dynamic:
+        for i, order in candidates.items():
+            info = decisions[times[i * 5]]
+            limit = policy(
+                bars[:i],
+                order.side,
+                info,
+                order.side * round(info["entry_stop"] * SCALE),
+            )
+            info.update(cost_screen(info, limit, order.side))
+            if info["cost_ok"]:
+                filtered[i] = order
+    for v in versions:
+        args = (
+            v,
+            filtered if v in FILTERED else candidates,
+            channel,
+            bars,
+            tape,
+            times,
+            decisions,
+        )
         deals[v], log = execute(*args, high_first=True)
         alternative[v], _ = execute(*args, high_first=False)
         ambiguous[v] = sum(r["ambiguous"] for r in log)
@@ -195,7 +242,7 @@ def replay(rows, previous):
             journal.append(dict(r, version=v))
             decisions[r["valid_from"]][v + "_status"] = r["status"]
     for row in decisions.values():
-        for v in EXITS:
+        for v in versions:
             row.setdefault(v + "_status", None)
         if row["decision"] == "eligible" and row["V7_status"] is None:
             row["decision"] = "in_position"

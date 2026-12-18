@@ -22,6 +22,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V8 context-based exits and matched trades](docs/fangfangtu-exits.md) · `python -m engine.fangfangtu_compare --exits --panel history`
 
+[V9 rolling context, entry costs and three-stock results](docs/fangfangtu-dynamic.md) · `python -m engine.fangfangtu_compare --dynamic --panel history`
+
 ## Run
 
 ```bash

@@ -22,6 +22,8 @@
 
 [V8 按背景止盈、提前退出与同一入场对照](docs/fangfangtu-exits.md) · `python -m engine.fangfangtu_compare --exits --panel history`
 
+[V9 持仓中重判背景、成本过滤和三股回测](docs/fangfangtu-dynamic.md) · `python -m engine.fangfangtu_compare --dynamic --panel history`
+
 ## 怎么跑
 
 ```bash

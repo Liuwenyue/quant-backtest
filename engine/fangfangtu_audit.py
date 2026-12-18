@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from engine.fangfangtu_compare import load_panel
-from engine.fangfangtu_expand import PRICE, SPLITS, valid_days
+from engine.fangfangtu_compare import load_panel, session_rows
+from engine.fangfangtu_expand import PRICE, SPLITS
 
 
 def verify_order(r, tape, clock):
@@ -26,7 +26,7 @@ def verify_order(r, tape, clock):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
-    if r.version.startswith(("V6", "V7", "V8")) or r.version == "V4":
+    if r.version.startswith(("V6", "V7", "V8", "V9")) or r.version == "V4":
         first, fail = clock[r.first_bar], clock[r.failure_bar]
         assert first < fail < start
         assert (
@@ -38,7 +38,7 @@ def verify_order(r, tape, clock):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith(("V6", "V7", "V8")):
+    if r.version.startswith(("V6", "V7", "V8", "V9")):
         structure = round(r.structure_stop * 10000) * side
         assert structure < min(lows[first - 5 : start])
         assert stop == max(channel, structure)
@@ -95,6 +95,38 @@ def verify_exit(r, tape, clock):
     assert round(r.exit * 10000) == tape[-1, 3]
 
 
+def classify(hh, ll, closes, opens):
+    bull, bear = (closes > opens), (closes < opens)
+    if all(
+        (closes[-2:] > max(hh[:10]))
+        & bull[-2:]
+        & (3 * closes[-2:] >= 2 * hh[-2:] + ll[-2:])
+    ):
+        kind, direction = "breakout", 1
+    elif all(
+        (closes[-2:] < min(ll[:10]))
+        & bear[-2:]
+        & (3 * closes[-2:] <= 2 * ll[-2:] + hh[-2:])
+    ):
+        kind, direction = "breakout", -1
+    else:
+        top = max(hh[6:]) - max(hh[:6])
+        bottom = min(ll[6:]) - min(ll[:6])
+        if top * bottom > 0:
+            direction = int(np.sign(top))
+            movement = np.abs(np.diff(np.r_[opens[0], closes])).sum()
+            down = np.diff(ll) < 0 if direction == 1 else np.diff(hh) > 0
+            prolonged = any(down[:-2] & down[1:-1] & down[2:])
+            strong = (
+                movement > 0 and 5 * direction * (closes[-1] - opens[0]) >= 2 * movement
+            )
+            kind = "tight" if strong and not prolonged else "broad"
+        else:
+            direction = 0
+            kind = "congestion" if 6 * (max(hh) - min(ll)) <= sum(hh - ll) else "range"
+    return kind, direction
+
+
 def verify_context(r, tape, clock, previous):
     """Only minutes strictly before order activation may determine the screen."""
     start = clock[r.valid_from]
@@ -142,34 +174,7 @@ def verify_context(r, tape, clock, previous):
     ll = blocks[:, :, 2].min(axis=1)
     closes = blocks[:, -1, 3]
     opens = blocks[:, 0, 0]
-    bull, bear = (closes > opens), (closes < opens)
-    if all(
-        (closes[-2:] > max(hh[:10]))
-        & bull[-2:]
-        & (3 * closes[-2:] >= 2 * hh[-2:] + ll[-2:])
-    ):
-        kind, direction = "breakout", 1
-    elif all(
-        (closes[-2:] < min(ll[:10]))
-        & bear[-2:]
-        & (3 * closes[-2:] <= 2 * ll[-2:] + hh[-2:])
-    ):
-        kind, direction = "breakout", -1
-    else:
-        top = max(hh[6:]) - max(hh[:6])
-        bottom = min(ll[6:]) - min(ll[:6])
-        if top * bottom > 0:
-            direction = int(np.sign(top))
-            movement = np.abs(np.diff(np.r_[opens[0], closes])).sum()
-            down = np.diff(ll) < 0 if direction == 1 else np.diff(hh) > 0
-            prolonged = any(down[:-2] & down[1:-1] & down[2:])
-            strong = (
-                movement > 0 and 5 * direction * (closes[-1] - opens[0]) >= 2 * movement
-            )
-            kind = "tight" if strong and not prolonged else "broad"
-        else:
-            direction = 0
-            kind = "congestion" if 6 * (max(hh) - min(ll)) <= sum(hh - ll) else "range"
+    kind, direction = classify(hh, ll, closes, opens)
     assert r.regime == kind and r.relative_direction == side * direction
     floor, ceiling = (min(ll), max(hh)) if side == 1 else (-max(hh), -min(ll))
     if start <= 90:
@@ -204,6 +209,27 @@ def verify_context(r, tape, clock, previous):
     allowed = r.good and r.location == "pass" and r.room_ok
     assert allowed == (r.decision in ("eligible", "in_position"))
     assert (r.decision == "eligible") == pd.notna(r.V7_status)
+    if hasattr(r, "cost_ok"):
+        if not allowed:
+            assert pd.isna(r.cost_ok) and pd.isna(r.net_room_r)
+            return
+        target = (side * round(r.target * 10000) // 100) * 100
+        if kind == "breakout":
+            top, base = (
+                (max(hh[:10]), min(ll[:10]))
+                if side == 1
+                else (-min(ll[:10]), -max(hh[:10]))
+            )
+            target = max((2 * top - base) // 100 * 100, entry + 100)
+        mid = (floor + ceiling) // 200 * 100
+        failed = kind == "broad" and low < floor < close < ceiling
+        reward = target - entry
+        if (kind == "range" or failed) and entry < mid < target:
+            reward = (mid + target) / 2 - entry
+        expenses = 200 + abs(entry) * 0.0006
+        ratio = (reward - expenses) / (risk + expenses)
+        assert isclose(r.net_room_r, ratio, abs_tol=1e-12)
+        assert r.cost_ok == (ratio >= 1 or isclose(ratio, 1, abs_tol=1e-12, rel_tol=0))
 
 
 def verify_managed_exit(r, tape, clock, screen):
@@ -247,15 +273,69 @@ def verify_managed_exit(r, tape, clock, screen):
     # Compare the first possible fill for each leg, including gap and stop priority.
     taken = None
     swing = None
-    strict = r.version == "V8_cross"
+    strict = r.version in ("V8_cross", "V9_cross")
+    stage = (
+        5
+        if r.version == "V9_cross"
+        else int(r.version[-1])
+        if r.version.startswith("V9.")
+        else 0
+    )
+    touched = confirmed = None
+    half_px = half
+    half_reason = None
+    strong_reviews = 0
+    last_regime = "initial"
     trigger = sign * round(r.entry_stop * 10000)
     first_vertex = next(k for k, x in enumerate(q[first]) if x >= trigger)
     for m in range(first, len(q)):
         block = m - m % 5
+        action = None
         if m == first or block == m:
             channel = (ceil(min(q[block - 50 : block, lo]) / 100) - 1) * 100
             levels = [(structure, "structure"), (channel, "channel")]
-            if kind in ("tight", "breakout") and block >= start + 15:
+            trend = False
+            if stage and block > start:
+                values = tape[block - 60 : block].reshape(12, 5, 4)
+                rolling, direction = classify(
+                    values[:, :, 1].max(axis=1),
+                    values[:, :, 2].min(axis=1),
+                    values[:, -1, 3],
+                    values[:, 0, 0],
+                )
+                last_regime = f"{rolling}/{direction * sign}"
+                if rolling in ("tight", "breakout"):
+                    trend = direction == sign
+                    strong_reviews += int(trend)
+                    if not trend:
+                        action = "opposite_trend"
+                x, y = q[block - 6, 3], q[block - 1, 3]
+                if not action and touched is not None and confirmed is None:
+                    if y <= full:
+                        action = "failed_level"
+                    elif block >= touched + 10:
+                        strong = True
+                        for bar in np.split(q[block - 10 : block], 2):
+                            c = bar[-1, 3]
+                            strong &= c > bar[0, 0] and 3 * c >= 2 * max(
+                                bar[:, hi]
+                            ) + min(bar[:, lo])
+                        if strong and y > x > full:
+                            confirmed = block
+                        else:
+                            action = "weak_follow"
+                if not action and stage >= 4:
+                    recent = q[block - 5 : block]
+                    if confirmed is not None and y <= full:
+                        action = "lost_level"
+                    elif (
+                        block >= start + 10
+                        and x > entry > y
+                        and y < recent[0, 0]
+                        and 3 * y <= max(recent[:, hi]) + 2 * min(recent[:, lo])
+                    ):
+                        action = "failed_entry"
+            if (trend or kind in ("tight", "breakout")) and block >= start + 15:
                 left, center, right = np.split(q[block - 15 : block], 3)
                 pivot = min(center[:, lo])
                 if pivot < min(min(left[:, lo]), min(right[:, lo])) and right[
@@ -279,25 +359,39 @@ def verify_managed_exit(r, tape, clock, screen):
             if p <= stop:
                 px, reason = (p if j == 0 else stop), cause
                 break
-            if early:
-                px, reason = p, "no_follow"
+            if action or early:
+                px, reason = p, action or "no_follow"
                 break
             if taken is None and half is not None and p >= half + strict:
                 taken = m
+                half_reason = "midpoint"
             if full is not None and p >= full + strict:
-                px, reason = full, "measured" if kind == "breakout" else "target"
-                break
+                if stage < 2:
+                    px, reason = full, "measured" if kind == "breakout" else "target"
+                    break
+                if touched is None:
+                    touched = block
+                    if stage >= 3 and taken is None:
+                        taken, half_px, half_reason = m, full, "level_half"
             if m == len(q) - 1 and j == 3:
                 px, reason = p, "session_close"
                 break
         else:
             continue
         assert clock[r.exit_time] == m and r.reason == reason
+        if stage:
+            assert r.last_regime == last_regime and r.reviews == (block - start) // 5
+            assert strong_reviews == r.strong_reviews
+            assert (clock[r.touch_bar] if pd.notna(r.touch_bar) else None) == touched
+            assert (
+                clock[r.confirmed_at] if pd.notna(r.confirmed_at) else None
+            ) == confirmed
+            assert (r.half_reason if pd.notna(r.half_reason) else None) == half_reason
         check_price(r.last_price, px)
         if taken is not None:
             assert clock[r.half_time] == taken
-            check_price(r.half_price, half)
-            px = (half + px) / 2
+            check_price(r.half_price, half_px)
+            px = (half_px + px) / 2
         else:
             assert pd.isna(r.half_time) and pd.isna(r.half_price)
         assert isclose(px * sign / 10000, r.exit, rel_tol=0, abs_tol=1e-12)
@@ -313,11 +407,14 @@ def verify_availability(screens, trades, versions):
             for t in trades[trades.version == v].itertuples()
         }
         busy = {}
-        for row in screens.sort_values(["symbol", "date", "valid_from"]).itertuples():
+        selected = screens.assign(submitted=screens[v + "_status"])
+        for row in selected.sort_values(["symbol", "date", "valid_from"]).itertuples():
             key = row.symbol, row.date
             eligible = row.decision in ("eligible", "in_position")
+            if v in ("V8_cost", "V9.5", "V9_cross"):
+                eligible = eligible and row.cost_ok
             allowed = eligible and row.valid_from > busy.get(key, "")
-            status = getattr(row, v + "_status")
+            status = row.submitted
             assert pd.notna(status) == allowed
             if status == "filled":
                 busy[key] = ends[(*key, row.valid_from)]
@@ -354,7 +451,9 @@ def audit(panel, cache, out):
     closed = 0
     for symbol, frame in frames:
         previous = None
-        for day, rows, reason in valid_days(frame, calendar):
+        for day, rows, reason, reset in session_rows(frame, calendar):
+            if reset:
+                previous = None
             if reason:
                 previous = None
                 continue
@@ -380,7 +479,7 @@ def audit(panel, cache, out):
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
-                if r.version.startswith("V8"):
+                if r.version.startswith(("V8", "V9")):
                     verify_managed_exit(r, tape, clock, references[r.valid_from])
                 else:
                     verify_exit(r, tape, clock)
@@ -459,7 +558,9 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path, default=Path("results/fft-timing"))
     parser.add_argument(
-        "--panel", choices=["history", "recent", "both"], default="history"
+        "--panel",
+        choices=["history", "recent", "both", "validation"],
+        default="history",
     )
     args = parser.parse_args()
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):

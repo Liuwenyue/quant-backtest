@@ -1,0 +1,5 @@
+symbol,trades,best_date,best_symbol,best_net,net_without_best
+AAPL,0,,,,
+GOOGL,2,,,,
+NVDA,4,2026-12-17,NVDA,0.0067296500920809,0.0028266915468537768
+portfolio,6,2026-12-17,NVDA,0.0067296500920809,-0.0002901673805428828

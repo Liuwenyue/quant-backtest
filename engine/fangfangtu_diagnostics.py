@@ -1,4 +1,4 @@
-"""Paired week resampling and trade concentration for the V7 and V8 comparisons."""
+"""Paired week resampling and trade concentration for the V7–V9 comparisons."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def compare_exits(t, keys, panel, out):
 
 
 def commission_sensitivity(trades):
-    """Reprice fixed V8 trades, preserving the original sizing and signals."""
+    """Reprice fixed trades, preserving the original sizing and signals."""
     rows = []
     for symbol, group in [*trades.groupby("symbol"), ("portfolio", trades)]:
         for rate in (0, 0.0001, 0.0002, 0.0003):
@@ -80,12 +80,113 @@ def commission_sensitivity(trades):
     return pd.DataFrame(rows)
 
 
+def matched_draws(pool, selected, draws=10000, seed=7):
+    """Diagnostic only. Random subsets of the unfiltered V9.4 list, no replacement."""
+    rng = np.random.default_rng(seed)
+    dates = pd.Index(sorted(pool.date.unique()))
+    daily = np.zeros((draws, len(dates)))
+    for symbol, group in pool.groupby("symbol"):
+        n = int(selected.symbol.eq(symbol).sum())
+        if not n:
+            continue
+        if n > len(group):
+            raise ValueError("Not enough trades for fixed-count comparison")
+        order = rng.random((draws, len(group))).argsort(axis=1)[:, :n]
+        cols = dates.get_indexer(group.date)[order]
+        np.add.at(
+            daily, (np.arange(draws)[:, None], cols), group.net.to_numpy()[order] / 3
+        )
+    return (1 + daily).prod(axis=1) - 1
+
+
+def dynamic_diagnostics(t, curves, keys, panel, out):
+    def subset(version):
+        return (
+            t[t.version == version].set_index(keys, verify_integrity=True).sort_index()
+        )
+
+    base = subset("V8")
+    v = subset("V9.5")
+    cost = subset("V8_cost")
+    pool = subset("V9.4")
+    for other in (base, cost, pool):
+        both = other.index.intersection(v.index)
+        fields = ["entry_time", "entry", "fraction"]
+        pd.testing.assert_frame_equal(
+            v.loc[both, fields], other.loc[both, fields], check_exact=True
+        )
+    pairs = pd.concat(
+        {
+            version: subset(version)[
+                [
+                    "entry_time",
+                    "entry",
+                    "fraction",
+                    "exit_time",
+                    "exit",
+                    "reason",
+                    "net",
+                ]
+            ]
+            for version in ("V8", "V8_cost", "V9.4", "V9.5")
+        },
+        axis=1,
+    )
+    pairs.columns = ["_".join(key) for key in pairs.columns]
+    pairs["exit_delta"] = pairs["V9.5_net"] - pairs["V8_cost_net"]
+    pairs.to_csv(out / f"{panel}_paired_trades.csv")
+    result = []
+    for symbol in [*sorted(t.symbol.unique()), "portfolio"]:
+        group = v.reset_index()
+        if symbol != "portfolio":
+            group = group[group.symbol == symbol]
+        weight = 3 if symbol == "portfolio" else 1
+        row = {"symbol": symbol, "trades": len(group)}
+        if group.net.gt(0).any():
+            best = group.net.idxmax()
+            daily = group.drop(best).groupby("date").net.sum() / weight
+            row.update(
+                best_date=group.at[best, "date"],
+                best_symbol=group.at[best, "symbol"],
+                best_net=group.at[best, "net"],
+                net_without_best=(1 + daily).prod() - 1,
+            )
+        result.append(row)
+    if panel == "history":
+        row = result[-1]
+        for ref, label in [("V8", "all"), ("V8_cost", "exits"), ("V9.4", "filter")]:
+            weeks, (lo, hi) = paired_weeks(curves, versions=(ref, "V9.5"))
+            row["weeks"] = weeks
+            row[label + "_low"] = lo
+            row[label + "_high"] = hi
+        if not v.index.isin(pool.index).all():
+            raise ValueError("Cannot match the unfiltered opportunity set")
+        pd.testing.assert_series_equal(
+            pool.loc[v.index, "net"], v.net, check_exact=True
+        )
+        draws = matched_draws(pool.reset_index(), v.reset_index())
+        actual = (1 + v.groupby(level="date").net.sum() / 3).prod() - 1
+        row.update(
+            random_p025=np.quantile(draws, 0.025),
+            random_median=np.median(draws),
+            random_p975=np.quantile(draws, 0.975),
+            random_as_good=np.mean(draws >= actual - 1e-12),
+        )
+    pd.DataFrame(result).to_csv(out / f"{panel}_diagnostics.csv", index=False)
+    commission_sensitivity(v.reset_index()).to_csv(
+        out / f"{panel}_fees.csv", index=False
+    )
+    print(panel, result)
+
+
 def diagnostics(panel, out):
     def read(name):
         return pd.read_csv(out / f"{panel}_{name}.csv")
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
+    if "V9.5" in set(read("summary").version):
+        return dynamic_diagnostics(t, read("curves"), keys, panel, out)
     exits = "V8" in set(t.version)
     versions = ("V7", "V8") if exits else ("V6_good", "V7")
     v = t[t.version == versions[1]]
@@ -120,7 +221,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("results/fft-context"))
     parser.add_argument(
-        "--panel", choices=["history", "recent", "both"], default="history"
+        "--panel",
+        choices=["history", "recent", "both", "validation"],
+        default="history",
     )
     args = parser.parse_args()
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
