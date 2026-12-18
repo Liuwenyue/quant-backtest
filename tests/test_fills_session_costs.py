@@ -123,3 +123,19 @@ def test_invalid_commission_rejected_even_without_trades(bad_rate):
         run(load_bars().head(1), cost_per_side=bad_rate)
     with pytest.raises(ValueError, match="commission"):
         commission_grid([], rates=(bad_rate,))
+
+
+@pytest.mark.parametrize("side,entry,touch,reason", [
+    (1, 114, 113.43, "stop"),
+    (1, 6, 6.06, "target"),
+    (-1, 6, 5.94, "target"),
+    (-1, 114, 114.57, "stop"),
+])
+def test_exact_decimal_touches_count_but_near_misses_do_not(side, entry, touch, reason):
+    def exit_at(price):
+        frame = _frame([dict(exec_open=entry, exec_close=entry,
+                             exec_high=max(entry, price), exec_low=min(entry, price))])
+        return walk_exit(frame, 0, side, "2026-01-02", "stop", hold=1)
+
+    assert exit_at(touch) == (0, touch, reason)
+    assert exit_at(touch + (entry - touch) * 1e-8) == (0, entry, "time")
