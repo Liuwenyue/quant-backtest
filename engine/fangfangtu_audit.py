@@ -26,7 +26,7 @@ def verify_order(r, tape, clock):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
-    if r.version.startswith(("V6", "V7")) or r.version == "V4":
+    if r.version.startswith(("V6", "V7", "V8")) or r.version == "V4":
         first, fail = clock[r.first_bar], clock[r.failure_bar]
         assert first < fail < start
         assert (
@@ -38,7 +38,7 @@ def verify_order(r, tape, clock):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith(("V6", "V7")):
+    if r.version.startswith(("V6", "V7", "V8")):
         structure = round(r.structure_stop * 10000) * side
         assert structure < min(lows[first - 5 : start])
         assert stop == max(channel, structure)
@@ -206,6 +206,123 @@ def verify_context(r, tape, clock, previous):
     assert (r.decision == "eligible") == pd.notna(r.V7_status)
 
 
+def verify_managed_exit(r, tape, clock, screen):
+    """Rebuild resting limits and all actual fills from the minute export."""
+    sign = 1 if r.side == "long" else -1
+    q = tape * sign
+    hi, lo = (1, 2) if sign == 1 else (2, 1)
+    start = clock[r.valid_from]
+    first = clock[r.entry_time]
+    entry = round(r.entry * 10000) * sign
+    structure = round(r.structure_stop * 10000) * sign
+    prior = q[start - 65 : start - 5]
+    half = full = None
+    kind = screen.regime
+    if r.version == "V8_early":
+        kind = "original"
+    elif kind == "breakout":
+        box = prior[:50]
+        projection = 2 * max(box[:, hi]) - min(box[:, lo])
+        full = max(projection // 100, ceil(entry / 100) + 1) * 100
+    elif kind != "tight":
+        bottom, top = min(prior[:, lo]), max(prior[:, hi])
+        if min(q[start - 5 : start, lo]) < bottom < q[start - 1, 3] < top:
+            kind = "failed_break"
+        full = (sign * round(screen.target * 10000) // 100) * 100
+        mid = ((bottom + top) // 200) * 100
+        if full <= entry:
+            kind, full = "gap", None
+        elif kind in ("range", "failed_break") and entry < mid < full:
+            half = mid
+    assert kind == r.exit_model
+
+    def check_price(value, expected):
+        if expected is None:
+            assert pd.isna(value)
+        else:
+            assert round(value * 10000) * sign == expected
+
+    check_price(r.half_limit, half)
+    check_price(r.full_limit, full)
+    # Compare the first possible fill for each leg, including gap and stop priority.
+    taken = None
+    swing = None
+    strict = r.version == "V8_cross"
+    trigger = sign * round(r.entry_stop * 10000)
+    first_vertex = next(k for k, x in enumerate(q[first]) if x >= trigger)
+    for m in range(first, len(q)):
+        block = m - m % 5
+        if m == first or block == m:
+            channel = (ceil(min(q[block - 50 : block, lo]) / 100) - 1) * 100
+            levels = [(structure, "structure"), (channel, "channel")]
+            if kind in ("tight", "breakout") and block >= start + 15:
+                left, center, right = np.split(q[block - 15 : block], 3)
+                pivot = min(center[:, lo])
+                if pivot < min(min(left[:, lo]), min(right[:, lo])) and right[
+                    -1, 3
+                ] > max(center[:, hi]):
+                    update = ((pivot - 1) // 100) * 100
+                    swing = update if swing is None else max(swing, update)
+            if swing is not None:
+                levels.append((swing, "swing_stop"))
+            stop, cause = max(levels, key=lambda x: x[0])
+        early = (
+            r.version != "V8_target"
+            and m == start + 10
+            and max(q[start + 4, 3], q[start + 9, 3]) < entry
+        )
+        for j, p in enumerate(q[m]):
+            if m == first and j < first_vertex:
+                continue
+            if taken is not None and entry > stop:
+                stop, cause = entry, "breakeven"
+            if p <= stop:
+                px, reason = (p if j == 0 else stop), cause
+                break
+            if early:
+                px, reason = p, "no_follow"
+                break
+            if taken is None and half is not None and p >= half + strict:
+                taken = m
+            if full is not None and p >= full + strict:
+                px, reason = full, "measured" if kind == "breakout" else "target"
+                break
+            if m == len(q) - 1 and j == 3:
+                px, reason = p, "session_close"
+                break
+        else:
+            continue
+        assert clock[r.exit_time] == m and r.reason == reason
+        check_price(r.last_price, px)
+        if taken is not None:
+            assert clock[r.half_time] == taken
+            check_price(r.half_price, half)
+            px = (half + px) / 2
+        else:
+            assert pd.isna(r.half_time) and pd.isna(r.half_price)
+        assert isclose(px * sign / 10000, r.exit, rel_tol=0, abs_tol=1e-12)
+        return
+    raise AssertionError("Missing final fill")
+
+
+def verify_availability(screens, trades, versions):
+    """A qualifying order is skipped only while that version holds a position."""
+    for v in versions:
+        ends = {
+            (t.symbol, t.date, t.valid_from): t.exit_time
+            for t in trades[trades.version == v].itertuples()
+        }
+        busy = {}
+        for row in screens.sort_values(["symbol", "date", "valid_from"]).itertuples():
+            key = row.symbol, row.date
+            eligible = row.decision in ("eligible", "in_position")
+            allowed = eligible and row.valid_from > busy.get(key, "")
+            status = getattr(row, v + "_status")
+            assert pd.notna(status) == allowed
+            if status == "filled":
+                busy[key] = ends[(*key, row.valid_from)]
+
+
 def audit(panel, cache, out):
     frames, calendar, _ = load_panel(panel, cache)
     orders = pd.read_csv(out / f"{panel}_orders.csv")
@@ -217,6 +334,8 @@ def audit(panel, cache, out):
     screens = None
     if "V7" in set(stats.version):
         screens = pd.read_csv(out / f"{panel}_decisions.csv")
+        if "V8" in set(stats.version):
+            verify_availability(screens, trades, stats.version.unique())
         screen_days = screens.groupby(["symbol", "date"]).indices
         keys = ["symbol", "date", "valid_from", "side", "entry_stop", "initial_stop"]
         for version in stats.version.unique():
@@ -251,15 +370,20 @@ def audit(panel, cache, out):
                     if previous is None
                     else tuple(round(x * 10000 / factor) for x in previous)
                 )
+                references = {}
                 for r in screens.iloc[screen_days.get((symbol, day), [])].itertuples():
                     verify_context(r, tape, clock, levels)
+                    references[r.valid_from] = r
                     examined += 1
                 previous = (rows.low.min(), rows.high.max())
             for r in orders.iloc[grouped.get((symbol, day), [])].itertuples():
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
-                verify_exit(r, tape, clock)
+                if r.version.startswith("V8"):
+                    verify_managed_exit(r, tape, clock, references[r.valid_from])
+                else:
+                    verify_exit(r, tape, clock)
                 closed += 1
     if screens is not None:
         assert examined == len(screens)
@@ -279,12 +403,31 @@ def audit(panel, cache, out):
     filled = orders[orders.status == "filled"].rename(
         columns={"event_time": "entry_time", "fill": "entry"}
     )
+    if "V8" in set(stats.version):
+        keys.extend(
+            [
+                "valid_from",
+                "valid_through",
+                "entry_stop",
+                "initial_stop",
+                "structure_stop",
+            ]
+        )
     pd.testing.assert_frame_equal(
         filled[keys].reset_index(drop=True), timed[keys].reset_index(drop=True)
     )
     sides = np.where(trades.side == "long", 1, -1)
     net = ((trades.exit / trades.entry - 1) * sides - 0.0006) * trades.fraction
     np.testing.assert_allclose(net, trades.net, rtol=0, atol=1e-12)
+    if "V8" in set(stats.version):
+        gross = (trades.exit / trades.entry - 1) * sides * trades.fraction
+        tick = (
+            (trades.exit - sides * 0.01) / (trades.entry + sides * 0.01) - 1
+        ) * sides
+        np.testing.assert_allclose(gross, trades.gross, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            (tick - 0.0006) * trades.fraction, trades.net_tick, rtol=0, atol=1e-12
+        )
     for s in stats.itertuples():
         group = trades[trades.version == s.version]
         portfolio = s.symbol == "portfolio"

@@ -125,6 +125,52 @@ def protective_stop(channel, side, structure):
     return level, "channel"
 
 
+def submit(version, order, channel, bars, tape, times, i, high_first):
+    """Freeze the size and protection before matching a single order."""
+    start = i * 5
+    keep = version == "V6_keep"
+    side = order.side
+    structure = order.stop if version.startswith("V6") else 0
+    stop, _ = protective_stop(channel[i], side, structure)
+    extreme = bars[i - 1].h if side == 1 else bars[i - 1].l
+    level = trigger(extreme, side)
+    reference = level / SCALE
+    fraction = (
+        size(reference, structure / SCALE)
+        if version in ("V6", "V6_good", "V6_keep")
+        else 1.0
+    )
+    status, m, fill, ambiguous = match(
+        tape, start, side, level, stop, high_first, keep=keep
+    )
+    detail = {
+        "side": "long" if side == 1 else "short",
+        "first_bar": times[5 * order.first] if order.first is not None else None,
+        "failure_bar": times[5 * order.failed] if order.failed is not None else None,
+        "signal_bar": times[start - 5],
+        "valid_from": times[start],
+        "valid_through": times[start + 4],
+        "extreme": extreme / SCALE,
+        "entry_stop": reference,
+        "initial_stop": stop / SCALE,
+        "structure_stop": structure / SCALE if structure else None,
+        "fraction": fraction,
+        "ambiguous": ambiguous,
+    }
+    record = dict(
+        **detail,
+        status=status,
+        event_time=times[m],
+        fill=fill / SCALE if fill is not None else None,
+    )
+    position = (
+        None
+        if fill is None
+        else dict(**detail, entry_time=times[m], entry=fill / SCALE)
+    )
+    return record, position, m, level, structure
+
+
 def simulate(version, orders, channel, bars, tape, times, *, high_first=True):
     trades, log = [], []
     position = None
@@ -137,52 +183,16 @@ def simulate(version, orders, channel, bars, tape, times, *, high_first=True):
             order = orders.get(i)
             if not order:
                 continue
-            side = order.side
-            structure = order.stop if version.startswith("V6") else 0
-            stop, reason = protective_stop(channel[i], side, structure)
-            extreme = bars[i - 1].h if side == 1 else bars[i - 1].l
-            level = trigger(extreme, side)
-            reference = level / SCALE
-            fraction = (
-                size(reference, structure / SCALE)
-                if version in ("V6", "V6_good", "V6_keep")
-                else 1.0
+            record, position, m, level, structure = submit(
+                version, order, channel, bars, tape, times, i, high_first
             )
-            status, m, fill, ambiguous = match(
-                tape, start, side, level, stop, high_first, keep=keep
-            )
-            detail = {
-                "side": "long" if side == 1 else "short",
-                "first_bar": times[5 * order.first]
-                if order.first is not None
-                else None,
-                "failure_bar": times[5 * order.failed]
-                if order.failed is not None
-                else None,
-                "signal_bar": times[start - 5],
-                "valid_from": times[start],
-                "valid_through": times[start + 4],
-                "extreme": extreme / SCALE,
-                "entry_stop": reference,
-                "initial_stop": stop / SCALE,
-                "structure_stop": structure / SCALE if structure else None,
-                "fraction": fraction,
-                "ambiguous": ambiguous,
-            }
-            log.append(
-                dict(
-                    **detail,
-                    status=status,
-                    event_time=times[m],
-                    fill=fill / SCALE if fill is not None else None,
-                )
-            )
-            if fill is None:
+            log.append(record)
+            if position is None:
                 continue
-            entry = fill / SCALE
-            position = dict(**detail, entry_time=times[m], entry=entry)
-        else:
-            stop, reason = protective_stop(channel[i], side, structure)
+            side = order.side
+            entry = position["entry"]
+            fraction = position["fraction"]
+        stop, reason = protective_stop(channel[i], side, structure)
         for j in range(m, start + 5):
             op, high, low, close = tape[j]
             touched = low <= stop if side == 1 else high >= stop

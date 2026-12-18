@@ -20,6 +20,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V7 context filters and per-stock comparison](docs/fangfangtu-context.md) · `python -m engine.fangfangtu_compare --context --panel history`
 
+[V8 context-based exits and matched trades](docs/fangfangtu-exits.md) · `python -m engine.fangfangtu_compare --exits --panel history`
+
 ## Run
 
 ```bash

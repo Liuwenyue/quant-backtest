@@ -20,6 +20,8 @@
 
 [V7 交易背景判断和三股回测](docs/fangfangtu-context.md) · `python -m engine.fangfangtu_compare --context --panel history`
 
+[V8 按背景止盈、提前退出与同一入场对照](docs/fangfangtu-exits.md) · `python -m engine.fangfangtu_compare --exits --panel history`
+
 ## 怎么跑
 
 ```bash

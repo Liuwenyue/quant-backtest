@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from engine import fangfangtu_context as background
+from engine import fangfangtu_exits
 from engine.fangfangtu import DEFAULT_SYMBOLS
 from engine.fangfangtu_expand import (
     HISTORY_SHA,
@@ -23,12 +24,13 @@ from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
 
 
-def evaluate(frames, calendar, *, journal=None, decisions=None):
+def evaluate(frames, calendar, *, journal=None, decisions=None, exits=False):
     versions = TIMED if journal is not None else VERSIONS
     if decisions is not None:
         if journal is None:
             raise ValueError("context mode requires a journal")
-        versions = background.CONTEXT
+        versions = fangfangtu_exits.EXITS if exits else background.CONTEXT
+        strategy = fangfangtu_exits if exits else background
     days = []
     records = []
     omitted = []
@@ -54,7 +56,7 @@ def evaluate(frames, calendar, *, journal=None, decisions=None):
                     deals, alternative, ambiguous, log = timed_replay(day, rows)
                 else:
                     levels = background.prior_range(previous, symbol, day)
-                    deals, alternative, ambiguous, log, details = background.replay(
+                    deals, alternative, ambiguous, log, details = strategy.replay(
                         rows, levels
                     )
                     decisions.extend(dict(r, symbol=symbol, date=day) for r in details)
@@ -142,14 +144,17 @@ def load_panel(panel, cache):
     return frames, calendar, manifest
 
 
-def run(panel, cache, out, *, timed=False, context=False):
+def run(panel, cache, out, *, timed=False, context=False, exits=False):
+    context = context or exits
     frames, calendar, manifest = load_panel(panel, cache)
     journal = [] if timed or context else None
     decisions = [] if context else None
     trades, daily, omitted = evaluate(
-        frames, calendar, journal=journal, decisions=decisions
+        frames, calendar, journal=journal, decisions=decisions, exits=exits
     )
     versions = background.CONTEXT if context else TIMED if timed else VERSIONS
+    if exits:
+        versions = fangfangtu_exits.EXITS
     summary, curves = summarize(trades, daily, calendar, versions)
     yearly = (1 + curves[["gross", "net", "one_tick"]]).groupby(
         [curves.version, curves.symbol, curves.date.str[:4].rename("year")]
@@ -187,6 +192,7 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--exits", action="store_true", help="Compare V7 and V8 exits")
     mode.add_argument(
         "--context", action="store_true", help="Compare V6 and V7 context filters"
     )
@@ -197,10 +203,19 @@ if __name__ == "__main__":
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-context"
+            "results/fft-exits"
+            if args.exits
+            else "results/fft-context"
             if args.context
             else "results/fft-timing"
             if args.timed
             else "results/fft-versions"
         )
-        run(panel, args.cache, out, timed=args.timed, context=args.context)
+        run(
+            panel,
+            args.cache,
+            out,
+            timed=args.timed,
+            context=args.context,
+            exits=args.exits,
+        )

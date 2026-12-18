@@ -115,9 +115,7 @@ def context(closed, order, channel, previous):
     }
 
 
-def replay(rows, previous):
-    bars, tape = aggregate(rows)
-    times = rows.time.tolist()
+def screen(bars, times, previous):
     orders, channel, _ = plans(bars)
     selected = {v: {} for v in CONTEXT}
     decisions = {}
@@ -159,6 +157,13 @@ def replay(rows, previous):
             good=good,
             decision=reason,
         )
+    return selected, channel, decisions
+
+
+def replay(rows, previous):
+    bars, tape = aggregate(rows)
+    times = rows.time.tolist()
+    selected, channel, decisions = screen(bars, times, previous)
     deals, alternative, ambiguous, journal = {}, {}, {}, []
     for v, group in selected.items():
         # Identical V6 risk, order, path and exit logic in every arm.
