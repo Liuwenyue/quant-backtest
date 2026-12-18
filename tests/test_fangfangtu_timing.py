@@ -2,7 +2,14 @@ import pandas as pd
 import pytest
 
 from engine.fangfangtu_patterns import Bar, aggregate
-from engine.fangfangtu_timing import SecondEntry, match, plans, replay, trigger
+from engine.fangfangtu_timing import (
+    SecondEntry,
+    match,
+    oriented_trigger,
+    plans,
+    replay,
+    trigger,
+)
 
 
 def test_tick_outside_rounds_one_full_cent_outward():
@@ -10,6 +17,14 @@ def test_tick_outside_rounds_one_full_cent_outward():
     assert trigger(120_7850, 1) == 120_8000
     assert trigger(120_7800, -1) == 120_7700
     assert trigger(120_7850, -1) == 120_7700
+    assert oriented_trigger(100_5000, 1) == 100_5100
+    assert oriented_trigger(-100_5000, -1) == -100_4900
+    for price in range(100_5000, 100_5100):
+        for side in (1, -1):
+            level = trigger(price, side)
+            assert level % 100 == 0
+            assert 100 <= (level - price) * side < 200
+            assert oriented_trigger(price * side, side) == level * side
 
 
 def test_same_minute_entry_and_stop_use_declared_path():

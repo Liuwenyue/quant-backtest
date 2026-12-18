@@ -22,8 +22,15 @@ TIMED = (*VERSIONS, "V6_good", "V6_keep")
 
 
 def trigger(price, side):
-    """At least one full cent past the signal, rounded outward to a cent."""
-    return side * ((side * price + 2 * CENT - 1) // CENT) * CENT
+    """Strict one-cent stop beyond a positive quoted price."""
+    if side == 1:
+        return ((price + CENT - 1) // CENT + 1) * CENT
+    return (price // CENT - 1) * CENT
+
+
+def oriented_trigger(price, side):
+    """Express a long or short stop in the oriented bar coordinates."""
+    return trigger(price, 1) if side == 1 else -trigger(-price, -1)
 
 
 @dataclass(frozen=True)
@@ -55,7 +62,7 @@ class SecondEntry:
         side = self.side
         a, b = prev.oriented(side), bar.oriented(side)
         self.bottom = min(self.bottom, b.l)
-        crossed = b.h >= trigger(a.h, 1)
+        crossed = b.h >= oriented_trigger(a.h, side)
         if trend_before == -side or trend_after == -side or b.h >= self.peak:
             self.side = 0
         elif self.first is None:
