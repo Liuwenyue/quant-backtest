@@ -16,6 +16,8 @@
 
 [六版策略回测和单股结果](docs/fangfangtu-versions.md) · 运行 `python -m engine.fangfangtu_compare --panel history`。
 
+[挂单时机修正、逐笔核验与三股对照](docs/fangfangtu-timing.md) · 运行 `python -m engine.fangfangtu_compare --timed --panel history`。
+
 ## 怎么跑
 
 ```bash

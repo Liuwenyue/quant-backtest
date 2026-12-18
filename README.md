@@ -16,6 +16,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [Six strategies and per-stock results](docs/fangfangtu-versions.md) · Run `python -m engine.fangfangtu_compare --panel history`.
 
+[Timed stop entries, audit and three-stock comparison](docs/fangfangtu-timing.md) · `python -m engine.fangfangtu_compare --timed --panel history`.
+
 ## Run
 
 ```bash

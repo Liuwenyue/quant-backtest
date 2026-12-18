@@ -256,6 +256,30 @@ def analyze(panel, frames, calendar, out):
     )
 
 
+# These eight sessions in HISTORY_SHA already use pre-split dollar prices.
+# Restrict the exceptions to this exact snapshot, never to other data sources.
+NVDA_UNADJUSTED = pd.to_datetime(
+    [
+        "2022-09-02",
+        "2023-01-13",
+        "2023-04-06",
+        "2023-05-26",
+        "2023-09-01",
+        "2023-12-22",
+        "2023-12-29",
+        "2024-01-12",
+    ]
+)
+
+
+def restore_snapshot(symbol, frame):
+    actual = restore(symbol, frame)
+    if symbol == "NVDA":
+        mask = frame.index.normalize().isin(NVDA_UNADJUSTED)
+        actual.loc[mask, PRICE] = frame.loc[mask, PRICE]
+    return actual
+
+
 def historical(cache):
     path = cache / "history.parquet"
     if fetch(path, HISTORY_URL) != HISTORY_SHA:
@@ -265,7 +289,7 @@ def historical(cache):
     q.index = q.pop(("date", ""))
     q = q.sort_index()
     for s in DEFAULT_SYMBOLS:
-        yield s, restore(s, q[s])
+        yield s, restore_snapshot(s, q[s])
 
 
 if __name__ == "__main__":

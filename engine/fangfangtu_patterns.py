@@ -95,7 +95,7 @@ class Pullback:
         return None
 
 
-def signals(bars):
+def signals(bars, *, legacy_second=True):
     """Order keys are executable bar indices. Signal at close i trades at open i+1."""
     orders = {k: {} for k in ("V3", "V4", "V5")}
     trend_at = {}
@@ -112,9 +112,10 @@ def signals(bars):
         if i + 1 == len(bars):
             break
         b = bars[i]
-        second = pullback.step(bars[i - 1], b, trend)
-        if second:
-            orders["V4"][i + 1] = second
+        if legacy_second:
+            second = pullback.step(bars[i - 1], b, trend)
+            if second:
+                orders["V4"][i + 1] = second
         if pending:
             side, level, expiry = pending
             v = b.oriented(side)
@@ -196,9 +197,7 @@ def simulate(version, orders, channel, tape, rows):
     return deals
 
 
-def replay(day, rows):
-    bars, tape = aggregate(rows)
-    orders, trend, channel = signals(bars)
+def controls(day, rows, trend):
     index = {t: i // 5 for i, t in enumerate(rows.time)}
     baseline, ambiguous = replay_day(day, rows)
 
@@ -227,6 +226,13 @@ def replay(day, rows):
         if ambiguous
         else deals.copy()
     )
+    return deals, alternative, ambiguous
+
+
+def replay(day, rows):
+    bars, tape = aggregate(rows)
+    orders, trend, channel = signals(bars)
+    deals, alternative, ambiguous = controls(day, rows, trend)
     for version in VERSIONS[2:]:
         key = "V4" if version.startswith("V6") else version
         deals[version] = simulate(version, orders[key], channel, tape, rows)

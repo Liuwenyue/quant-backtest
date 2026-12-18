@@ -18,9 +18,12 @@ from engine.fangfangtu_expand import (
     yahoo,
 )
 from engine.fangfangtu_patterns import VERSIONS, replay
+from engine.fangfangtu_timing import TIMED
+from engine.fangfangtu_timing import replay as timed_replay
 
 
-def evaluate(frames, calendar):
+def evaluate(frames, calendar, *, journal=None):
+    versions = TIMED if journal is not None else VERSIONS
     days = []
     records = []
     omitted = []
@@ -29,16 +32,20 @@ def evaluate(frames, calendar):
         if symbol in seen or symbol not in DEFAULT_SYMBOLS:
             raise ValueError("unexpected or duplicate symbol")
         seen.add(symbol)
-        count = 0
+        valid_count = 0
         for day, rows, reason in valid_days(frame, calendar):
             if reason:
                 omitted.append([symbol, day, reason])
                 continue
-            count += 1
-            deals, alternative, ambiguous = replay(
-                day, rows.assign(time=rows.index.strftime("%H:%M"))
-            )
-            for v in VERSIONS:
+            valid_count += 1
+            rows = rows.assign(time=rows.index.strftime("%H:%M"))
+            if journal is None:
+                deals, alternative, event_count = replay(day, rows)
+                ambiguous = {"V1": event_count, "V2": event_count}
+            else:
+                deals, alternative, ambiguous, log = timed_replay(day, rows)
+                journal.extend(dict(r, symbol=symbol, date=day) for r in log)
+            for v in versions:
                 trades = deals[v]
                 for r in trades:
                     records.append(dict(r, version=v, symbol=symbol, date=day))
@@ -52,10 +59,10 @@ def evaluate(frames, calendar):
                         "net": sum(t["net"] for t in trades),
                         "one_tick": sum(t["net_tick"] for t in trades),
                         "low_first": sum(t["net"] for t in alternative.get(v, trades)),
-                        "ambiguous": ambiguous if v in alternative else 0,
+                        "ambiguous": ambiguous.get(v, 0),
                     }
                 )
-        if count < 0.9 * len(calendar):
+        if valid_count < 0.9 * len(calendar):
             raise ValueError(f"{symbol} coverage below 90%")
     if seen != set(DEFAULT_SYMBOLS):
         raise ValueError("missing symbol")
@@ -66,10 +73,10 @@ def evaluate(frames, calendar):
     )
 
 
-def summarize(trades, daily, calendar):
+def summarize(trades, daily, calendar, versions=VERSIONS):
     stats = []
     curves = []
-    for v in VERSIONS:
+    for v in versions:
         for s in (*DEFAULT_SYMBOLS, "portfolio"):
             d = daily[daily.version == v]
             t = trades[trades.version == v]
@@ -101,7 +108,7 @@ def summarize(trades, daily, calendar):
     return pd.DataFrame(stats), pd.concat(curves, ignore_index=True)
 
 
-def run(panel, cache, out):
+def load_panel(panel, cache):
     if panel == "history":
         calendar = grid("2022-08-02", "2024-08-19")
         frames = historical(cache)
@@ -117,12 +124,20 @@ def run(panel, cache, out):
         checks = json.loads(pinned.read_text())
         if any(checks.get(key) != val for key, val in manifest.items()):
             raise ValueError("Yahoo snapshot differs from archived panel")
-    trades, daily, omitted = evaluate(frames, calendar)
-    summary, curves = summarize(trades, daily, calendar)
+    return frames, calendar, manifest
+
+
+def run(panel, cache, out, *, timed=False):
+    frames, calendar, manifest = load_panel(panel, cache)
+    journal = [] if timed else None
+    trades, daily, omitted = evaluate(frames, calendar, journal=journal)
+    summary, curves = summarize(trades, daily, calendar, TIMED if timed else VERSIONS)
     yearly = (1 + curves[["gross", "net", "one_tick"]]).groupby(
         [curves.version, curves.symbol, curves.date.str[:4].rename("year")]
     ).prod() - 1
     out.mkdir(exist_ok=True, parents=True)
+    if timed:
+        pd.DataFrame(journal).to_csv(out / f"{panel}_orders.csv", index=False)
     for name, table in [
         ("trades", trades),
         ("daily", daily),
@@ -149,8 +164,14 @@ if __name__ == "__main__":
         "--panel", choices=["history", "recent", "both"], default="history"
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
-    parser.add_argument("--out", type=Path, default=Path("results/fft-versions"))
+    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--timed", action="store_true", help="Use stop entries and export order journal"
+    )
     args = parser.parse_args()
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
-        run(panel, args.cache, args.out)
+        out = args.out or Path(
+            "results/fft-timing" if args.timed else "results/fft-versions"
+        )
+        run(panel, args.cache, out, timed=args.timed)
