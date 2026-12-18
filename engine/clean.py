@@ -91,14 +91,14 @@ def flag_revert_spikes(
 
 
 def assert_single_feed(df: pd.DataFrame) -> None:
-    """Yahoo full-market volume and Alpaca IEX volume are not one sample."""
+    """One tape per sample."""
     if "feed" not in df.columns:
         return
     feeds = {str(v) for v in df["feed"].dropna().unique()}
     if len(feeds) > 1:
         raise ValueError(
             "refusing mixed feeds "
-            f"{sorted(feeds)}; Yahoo full-market volume and Alpaca IEX volume "
+            f"{sorted(feeds)}; volumes from different tapes "
             "cannot share a VWAP or a volume filter"
         )
 

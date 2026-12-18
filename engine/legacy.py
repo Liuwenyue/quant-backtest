@@ -118,6 +118,8 @@ def run_close_stops(
     New arguments are optional. The no-argument call replays the frame's
     stored columns with the locked stop, take-profit, and hold.
     """
+    if "interval" in df and not df["interval"].eq("1m").all():
+        raise ValueError("legacy replay requires 1m bars")
     chosen = resolve_rules(
         rules,
         stop=stop,

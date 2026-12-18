@@ -27,7 +27,8 @@ def nyse():
             f"this engine pins {PINNED_EXCHANGE_CALENDARS}"
         )
     if _CALENDAR is None:
-        _CALENDAR = xcals.get_calendar(NYSE_CALENDAR)
+        # The library default moves with the system clock and drops older history.
+        _CALENDAR = xcals.get_calendar(NYSE_CALENDAR, start="1970-01-01", end="2035-12-31")
     return _CALENDAR
 
 

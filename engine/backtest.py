@@ -35,6 +35,15 @@ from engine.snapshot import assert_snapshot_identity
 from engine.warmup import warmup_start_index
 
 
+def _bar_minutes(df: pd.DataFrame) -> int:
+    if "interval" not in df:
+        return 1
+    interval = df["interval"].iloc[0]
+    if interval not in ("1m", "5m", "15m") or not df["interval"].eq(interval).all():
+        raise ValueError("15-minute momentum requires a single 1m, 5m or 15m interval")
+    return int(interval[:-1])
+
+
 def add_features(
     df: pd.DataFrame,
     *,
@@ -52,6 +61,14 @@ def add_features(
     if cap_mode not in CAP_MODES:
         raise ValueError(f"cap_mode must be one of {CAP_MODES}")
     out = prepare_prices(df, cap_multiple=cap_multiple)
+    minutes = _bar_minutes(out)
+    lookback = MOM_WINDOW // minutes
+    # Gaps would turn a fixed horizon into an arbitrary holding period.
+    times = out["time"]
+    clock = times.str[:2].astype(int) * 60 + times.str[3:].astype(int)
+    same_day = out.date.eq(out.date.shift())
+    if not out.date.is_monotonic_increasing or (same_day & clock.diff().ne(minutes)).any():
+        raise ValueError("expected ordered, contiguous intraday bars")
     if cap_mode == CAP_SAME_SESSION:
         out["vol_signal"] = out["vol_lookahead"]
     else:
@@ -78,8 +95,8 @@ def add_features(
     out["atr"] = tr.rolling(ATR_WINDOW, min_periods=atr_min).mean()
     out["atr_pct"] = out["atr"] / close
     out["thresh"] = np.maximum(threshold, ATR_MULTIPLE * out["atr_pct"])
-    out["mom15"] = close / close.shift(MOM_WINDOW) - 1.0
-    out.loc[out["date"].to_numpy() != out["date"].shift(MOM_WINDOW).to_numpy(), "mom15"] = np.nan
+    out["mom15"] = close / close.shift(lookback) - 1.0
+    out.loc[out["date"].to_numpy() != out["date"].shift(lookback).to_numpy(), "mom15"] = np.nan
     out["vol_sma20"] = out["vol_signal"].rolling(VOL_SMA_WINDOW, min_periods=vol_min).mean()
     return out
 
@@ -134,8 +151,7 @@ def raw_signals(
     )
     ends = session_ends(frame["date"], frame["time"])
     found: list[tuple[int, int]] = []
-    last = len(frame) - 1
-    for i in range(max(last, 0)):
+    for i in range(len(frame)):
         row = frame.iloc[i]
         day = str(row["date"])
         side = entry_signal(row, ends.get(day, "00:00"), position=i, enforce_warmup=enforce_warmup)
@@ -165,7 +181,7 @@ def run(
     complete. ``breaker`` defaults to off with both limits unset. A limit
     does not turn its switch on. Stop, take-profit, hold, threshold, the
     volume-cap multiple, and cap mode are optional and default to the locked
-    rules. The default cap is the causal expanding median.
+    rules. Hold is in minutes for intraday runs. The default cap is the causal expanding median.
     """
     assert_snapshot_identity(df)
     validate_commission(cost_per_side)
@@ -179,6 +195,12 @@ def run(
         cap_mode=cap_mode,
         default_cap_mode=CAP_EXPANDING,
     )
+    # The frozen 15-minute horizons are elapsed time. ATR and volume SMA
+    # remain bar windows, so coarse replays are separate diagnostics.
+    minutes = _bar_minutes(df)
+    if chosen.hold % minutes:
+        raise ValueError("hold in minutes must be divisible by the bar interval")
+    hold_bars = chosen.hold // minutes
     breaker = resolve_breaker(breaker)
     frame = add_features(
         df,
@@ -212,8 +234,8 @@ def run(
         if str(frame.iloc[entry_idx]["date"]) != day:
             i += 1
             continue
-        stop_exit = walk_exit(frame, entry_idx, side, day, "stop", chosen.stop, chosen.target, chosen.hold)
-        close_exit = walk_exit(frame, entry_idx, side, day, "close", chosen.stop, chosen.target, chosen.hold)
+        stop_exit = walk_exit(frame, entry_idx, side, day, "stop", chosen.stop, chosen.target, hold_bars)
+        close_exit = walk_exit(frame, entry_idx, side, day, "close", chosen.stop, chosen.target, hold_bars)
         if stop_exit is None or close_exit is None:
             # The position is still open at the cut. Do not reuse its bars.
             while i < last and str(frame.iloc[i]["date"]) == day:

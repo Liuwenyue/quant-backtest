@@ -16,6 +16,8 @@ _IEX = {"iex", "alpaca", "alpaca_iex"}
 
 def tape_of(name: str) -> str:
     key = str(name).strip().lower()
+    if key == "eastmoney":
+        return key
     if key in _YAHOO:
         return "yahoo"
     if key in _IEX:
@@ -28,7 +30,13 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
     missing = [column for column in SNAPSHOT_COLUMNS if column not in df.columns]
     if missing:
         raise ValueError(f"refusing run without snapshot identity; missing {missing}")
-    for column in SNAPSHOT_COLUMNS:
+    columns = list(SNAPSHOT_COLUMNS)
+    if df["snapshot_source"].eq("eastmoney").any():
+        for field in ("symbol", "interval"):
+            if field not in df:
+                raise ValueError(f"missing Eastmoney {field}")
+            columns.append(field)
+    for column in columns:
         if df[column].isna().any() or df[column].nunique(dropna=False) != 1:
             values = sorted({str(value) for value in df[column].tolist()})
             raise ValueError(f"refusing mixed snapshots on {column}: {values}")
@@ -41,6 +49,5 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
     feed_tape = tape_of(str(df["feed"].iloc[0]))
     if source_tape != feed_tape:
         raise ValueError(
-            "refusing snapshot whose source does not match its feed; "
-            "Yahoo full-market volume and Alpaca IEX volume cannot share a run"
+            f"snapshot source {source_tape} differs from feed {feed_tape} (Yahoo, IEX, Eastmoney)"
         )
