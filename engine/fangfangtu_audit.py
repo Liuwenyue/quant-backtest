@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from engine.fangfangtu_compare import load_panel
-from engine.fangfangtu_expand import PRICE, valid_days
+from engine.fangfangtu_expand import PRICE, SPLITS, valid_days
 
 
 def verify_order(r, tape, clock):
@@ -26,7 +26,7 @@ def verify_order(r, tape, clock):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
-    if r.version.startswith("V6") or r.version == "V4":
+    if r.version.startswith(("V6", "V7")) or r.version == "V4":
         first, fail = clock[r.first_bar], clock[r.failure_bar]
         assert first < fail < start
         assert (
@@ -38,7 +38,7 @@ def verify_order(r, tape, clock):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith("V6"):
+    if r.version.startswith(("V6", "V7")):
         structure = round(r.structure_stop * 10000) * side
         assert structure < min(lows[first - 5 : start])
         assert stop == max(channel, structure)
@@ -95,6 +95,117 @@ def verify_exit(r, tape, clock):
     assert round(r.exit * 10000) == tape[-1, 3]
 
 
+def verify_context(r, tape, clock, previous):
+    """Only minutes strictly before order activation may determine the screen."""
+    start = clock[r.valid_from]
+    assert start >= 65 and start % 5 == 0 and clock[r.signal_bar] == start - 5
+    side = 1 if r.side == "long" else -1
+    prior = tape[: start - 5]
+    signal = tape[start - 5 : start]
+    high_index = 1 if side == 1 else 2
+    low_index = 2 if side == 1 else 1
+    assert round(r.window_high * 10000) == max(prior[-60:, 1])
+    assert round(r.window_low * 10000) == min(prior[-60:, 2])
+    assert round(r.session_level * 10000) * side == max(prior[:, high_index] * side)
+    assert round(r.local_level * 10000) * side == max(prior[-60:, high_index] * side)
+    if previous is None:
+        assert pd.isna(r.previous_level)
+    else:
+        assert round(r.previous_level * 10000) == previous[side == 1]
+    if start >= 90:
+        assert round(r.opening_level * 10000) * side == max(
+            tape[:90, high_index] * side
+        )
+    else:
+        assert pd.isna(r.opening_level)
+    op, close = signal[0, 0] * side, signal[-1, 3] * side
+    high, low = max(signal[:, high_index] * side), min(signal[:, low_index] * side)
+    assert r.good == (close > op and 3 * (close - low) >= 2 * (high - low))
+    entry = (ceil(high / 100) + 1) * 100
+    assert entry == round(r.entry_stop * 10000) * side
+    levels = [r.local_level, r.session_level, r.opening_level, r.previous_level]
+    nearby = [
+        side * round(p * 10000)
+        for p in levels
+        if pd.notna(p) and side * round(p * 10000) >= close
+    ]
+    if nearby:
+        risk = entry - side * round(r.initial_stop * 10000)
+        assert risk > 0 and min(nearby) == round(r.target * 10000) * side
+        assert isclose(r.room_r, (min(nearby) - entry) / risk, abs_tol=1e-12)
+        assert r.room_ok == (min(nearby) - entry >= risk)
+    else:
+        assert pd.isna(r.target) and not r.room_ok
+    # Reconstruct from minute extrema rather than calling the signal generator.
+    blocks = prior[-60:].reshape(12, 5, 4)
+    hh = blocks[:, :, 1].max(axis=1)
+    ll = blocks[:, :, 2].min(axis=1)
+    closes = blocks[:, -1, 3]
+    opens = blocks[:, 0, 0]
+    bull, bear = (closes > opens), (closes < opens)
+    if all(
+        (closes[-2:] > max(hh[:10]))
+        & bull[-2:]
+        & (3 * closes[-2:] >= 2 * hh[-2:] + ll[-2:])
+    ):
+        kind, direction = "breakout", 1
+    elif all(
+        (closes[-2:] < min(ll[:10]))
+        & bear[-2:]
+        & (3 * closes[-2:] <= 2 * ll[-2:] + hh[-2:])
+    ):
+        kind, direction = "breakout", -1
+    else:
+        top = max(hh[6:]) - max(hh[:6])
+        bottom = min(ll[6:]) - min(ll[:6])
+        if top * bottom > 0:
+            direction = int(np.sign(top))
+            movement = np.abs(np.diff(np.r_[opens[0], closes])).sum()
+            down = np.diff(ll) < 0 if direction == 1 else np.diff(hh) > 0
+            prolonged = any(down[:-2] & down[1:-1] & down[2:])
+            strong = (
+                movement > 0 and 5 * direction * (closes[-1] - opens[0]) >= 2 * movement
+            )
+            kind = "tight" if strong and not prolonged else "broad"
+        else:
+            direction = 0
+            kind = "congestion" if 6 * (max(hh) - min(ll)) <= sum(hh - ll) else "range"
+    assert r.regime == kind and r.relative_direction == side * direction
+    floor, ceiling = (min(ll), max(hh)) if side == 1 else (-max(hh), -min(ll))
+    if start <= 90:
+        level, begin = r.previous_level, start - 15
+    else:
+        level, begin = r.opening_level, max(90, start - 15)
+    reject = False
+    if pd.notna(level):
+        boundary = side * round(level * 10000)
+        for m in range(begin, start, 5):
+            if (
+                max(tape[m : m + 5, high_index] * side) >= boundary
+                and max(close, tape[m + 4, 3] * side) < boundary
+            ):
+                reject = True
+    assert r.rejected_level == reject
+    if direction * side < 0:
+        expected = "countertrend"
+    elif kind == "congestion":
+        expected = "congestion"
+    elif kind == "range" and (
+        3 * low > 2 * floor + ceiling or 2 * entry > floor + ceiling
+    ):
+        expected = "range_position"
+    elif kind == "broad" and 2 * low > floor + ceiling:
+        expected = "shallow_pullback"
+    elif reject:
+        expected = "failed_previous" if start <= 90 else "failed_opening"
+    else:
+        expected = "pass"
+    assert r.location == expected
+    allowed = r.good and r.location == "pass" and r.room_ok
+    assert allowed == (r.decision in ("eligible", "in_position"))
+    assert (r.decision == "eligible") == pd.notna(r.V7_status)
+
+
 def audit(panel, cache, out):
     frames, calendar, _ = load_panel(panel, cache)
     orders = pd.read_csv(out / f"{panel}_orders.csv")
@@ -103,20 +214,56 @@ def audit(panel, cache, out):
     grouped = orders.groupby(["symbol", "date"]).indices
     timed = trades[~trades.version.isin(["V1", "V2"])]
     exits = timed.groupby(["symbol", "date"]).indices
+    screens = None
+    if "V7" in set(stats.version):
+        screens = pd.read_csv(out / f"{panel}_decisions.csv")
+        screen_days = screens.groupby(["symbol", "date"]).indices
+        keys = ["symbol", "date", "valid_from", "side", "entry_stop", "initial_stop"]
+        for version in stats.version.unique():
+            status = version + "_status"
+            submitted = screens[screens[status].notna()].rename(
+                columns={status: "status"}
+            )
+            expected = orders[orders.version == version]
+            pd.testing.assert_frame_equal(
+                submitted[[*keys, "status"]].reset_index(drop=True),
+                expected[[*keys, "status"]].reset_index(drop=True),
+                check_dtype=False,
+            )
+    examined = 0
     checked = 0
     closed = 0
     for symbol, frame in frames:
+        previous = None
         for day, rows, reason in valid_days(frame, calendar):
-            if reason or (symbol, day) not in grouped:
+            if reason:
+                previous = None
+                continue
+            if screens is None and (symbol, day) not in grouped:
                 continue
             tape = np.rint(rows[PRICE].to_numpy() * 10000).astype("int64")
             clock = {t: i for i, t in enumerate(rows.index.strftime("%H:%M"))}
-            for r in orders.iloc[grouped[symbol, day]].itertuples():
+            if screens is not None:
+                split, ratio = SPLITS.get(symbol, (None, 1))
+                factor = ratio if split == day else 1
+                levels = (
+                    None
+                    if previous is None
+                    else tuple(round(x * 10000 / factor) for x in previous)
+                )
+                for r in screens.iloc[screen_days.get((symbol, day), [])].itertuples():
+                    verify_context(r, tape, clock, levels)
+                    examined += 1
+                previous = (rows.low.min(), rows.high.max())
+            for r in orders.iloc[grouped.get((symbol, day), [])].itertuples():
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
                 verify_exit(r, tape, clock)
                 closed += 1
+    if screens is not None:
+        assert examined == len(screens)
+        print(panel, "context screens", examined, "OK")
     assert closed == len(timed)
     assert checked == len(orders)
     keys = [

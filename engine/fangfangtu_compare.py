@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from engine import fangfangtu_context as background
 from engine.fangfangtu import DEFAULT_SYMBOLS
 from engine.fangfangtu_expand import (
     HISTORY_SHA,
@@ -22,8 +23,12 @@ from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
 
 
-def evaluate(frames, calendar, *, journal=None):
+def evaluate(frames, calendar, *, journal=None, decisions=None):
     versions = TIMED if journal is not None else VERSIONS
+    if decisions is not None:
+        if journal is None:
+            raise ValueError("context mode requires a journal")
+        versions = background.CONTEXT
     days = []
     records = []
     omitted = []
@@ -32,9 +37,11 @@ def evaluate(frames, calendar, *, journal=None):
         if symbol in seen or symbol not in DEFAULT_SYMBOLS:
             raise ValueError("unexpected or duplicate symbol")
         seen.add(symbol)
+        previous = None
         valid_count = 0
         for day, rows, reason in valid_days(frame, calendar):
             if reason:
+                previous = None
                 omitted.append([symbol, day, reason])
                 continue
             valid_count += 1
@@ -43,7 +50,15 @@ def evaluate(frames, calendar, *, journal=None):
                 deals, alternative, event_count = replay(day, rows)
                 ambiguous = {"V1": event_count, "V2": event_count}
             else:
-                deals, alternative, ambiguous, log = timed_replay(day, rows)
+                if decisions is None:
+                    deals, alternative, ambiguous, log = timed_replay(day, rows)
+                else:
+                    levels = background.prior_range(previous, symbol, day)
+                    deals, alternative, ambiguous, log, details = background.replay(
+                        rows, levels
+                    )
+                    decisions.extend(dict(r, symbol=symbol, date=day) for r in details)
+                    previous = rows
                 journal.extend(dict(r, symbol=symbol, date=day) for r in log)
             for v in versions:
                 trades = deals[v]
@@ -127,16 +142,22 @@ def load_panel(panel, cache):
     return frames, calendar, manifest
 
 
-def run(panel, cache, out, *, timed=False):
+def run(panel, cache, out, *, timed=False, context=False):
     frames, calendar, manifest = load_panel(panel, cache)
-    journal = [] if timed else None
-    trades, daily, omitted = evaluate(frames, calendar, journal=journal)
-    summary, curves = summarize(trades, daily, calendar, TIMED if timed else VERSIONS)
+    journal = [] if timed or context else None
+    decisions = [] if context else None
+    trades, daily, omitted = evaluate(
+        frames, calendar, journal=journal, decisions=decisions
+    )
+    versions = background.CONTEXT if context else TIMED if timed else VERSIONS
+    summary, curves = summarize(trades, daily, calendar, versions)
     yearly = (1 + curves[["gross", "net", "one_tick"]]).groupby(
         [curves.version, curves.symbol, curves.date.str[:4].rename("year")]
     ).prod() - 1
     out.mkdir(exist_ok=True, parents=True)
-    if timed:
+    if context:
+        pd.DataFrame(decisions).to_csv(out / f"{panel}_decisions.csv", index=False)
+    if journal is not None:
         pd.DataFrame(journal).to_csv(out / f"{panel}_orders.csv", index=False)
     for name, table in [
         ("trades", trades),
@@ -165,13 +186,21 @@ if __name__ == "__main__":
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--context", action="store_true", help="Compare V6 and V7 context filters"
+    )
+    mode.add_argument(
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-timing" if args.timed else "results/fft-versions"
+            "results/fft-context"
+            if args.context
+            else "results/fft-timing"
+            if args.timed
+            else "results/fft-versions"
         )
-        run(panel, args.cache, out, timed=args.timed)
+        run(panel, args.cache, out, timed=args.timed, context=args.context)

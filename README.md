@@ -18,6 +18,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [Timed stop entries, audit and three-stock comparison](docs/fangfangtu-timing.md) · `python -m engine.fangfangtu_compare --timed --panel history`.
 
+[V7 context filters and per-stock comparison](docs/fangfangtu-context.md) · `python -m engine.fangfangtu_compare --context --panel history`
+
 ## Run
 
 ```bash

@@ -18,6 +18,8 @@
 
 [挂单时机修正、逐笔核验与三股对照](docs/fangfangtu-timing.md) · 运行 `python -m engine.fangfangtu_compare --timed --panel history`。
 
+[V7 交易背景判断和三股回测](docs/fangfangtu-context.md) · `python -m engine.fangfangtu_compare --context --panel history`
+
 ## 怎么跑
 
 ```bash
