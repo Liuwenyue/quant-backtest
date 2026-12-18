@@ -1,5 +1,7 @@
 # 方方土的十根线突破反手回测
 
+[扩样回测 · 29,227 笔新增交易、等权组合净值与成本分析](fangfangtu-expanded.md)
+
 按《踏上交易之路》第 5 课[03:33 的突破示例](https://www.youtube.com/watch?v=V0za4BdLtE0&t=213s)和[04:08 的反手说明](https://www.youtube.com/watch?v=V0za4BdLtE0&t=248s)整理。依据公开中文转写，原片音画尚未全程复核。讲者用这个例子讨论仓位与连续亏损。本次只测试这一条规则。
 
 ## 复现
