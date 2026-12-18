@@ -5,9 +5,69 @@ The second half of the calendar is reported once. Rules are not refit on it.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pandas as pd
 
-from engine.constants import REGIME_DOWN, REGIME_UP, TRAIN_SESSIONS
+from engine.constants import (
+    ATR_WINDOW,
+    HOLD_BARS,
+    MOM_WINDOW,
+    REGIME_DOWN,
+    REGIME_UP,
+    TRAIN_SESSIONS,
+    VOL_SMA_WINDOW,
+)
+from engine.params import CAP_EXPANDING, RuleParams
+
+
+LOOKBACK_BARS = max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW)
+MIN_EMBARGO = max(LOOKBACK_BARS, HOLD_BARS)
+
+
+@dataclass(frozen=True)
+class EvaluationProtocol:
+    """Precommit for one-minute bars, using the original 10/9 session split.
+
+    Slide the full window by the test length. Score only sessions wholly
+    outside the embargo. Use the corrected engine's default commission and
+    stop fills. Stop at a positive train sum followed by a negative test sum.
+    """
+
+    protocol_id: str = "frozen-rules-v1"
+    rules: RuleParams = RuleParams(cap_mode=CAP_EXPANDING)
+    train_sessions: int = TRAIN_SESSIONS
+    test_sessions: int = 9
+    step_sessions: int = 9
+    embargo_bars: int = MIN_EMBARGO
+    confirmation: bool = False
+    role: str = "evaluation protocol, not a PnL baseline"
+
+
+FROZEN_V1 = EvaluationProtocol()
+
+
+def _require_protocol(record: EvaluationProtocol | None) -> EvaluationProtocol:
+    if not isinstance(record, EvaluationProtocol):
+        raise ValueError("a precommitted evaluation protocol is required")
+    if record.embargo_bars < MIN_EMBARGO:
+        raise ValueError(f"embargo_bars must be at least {MIN_EMBARGO}")
+    if record != FROZEN_V1:
+        raise ValueError("expected the frozen-rules-v1 precommit")
+    return FROZEN_V1
+
+
+def purge_trades(
+    trades: pd.DataFrame, split_index: int, record: EvaluationProtocol | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Filter labels in absolute bar positions before scoring whole sessions."""
+    embargo_bars = _require_protocol(record).embargo_bars
+    if trades.empty:
+        return trades, trades
+    signal = trades["signal_idx"]
+    train = (signal < split_index) & (trades["exit_idx"] < split_index - embargo_bars)
+    test = (signal >= split_index + embargo_bars) & (signal - LOOKBACK_BARS >= split_index)
+    return trades.loc[train], trades.loc[test]
 
 
 def session_returns(df: pd.DataFrame) -> pd.Series:
