@@ -12,6 +12,8 @@
 
 后续工作的设计说明在 [docs/OPTIMIZATION_PLAN.zh.md](docs/OPTIMIZATION_PLAN.zh.md)（[English](docs/OPTIMIZATION_PLAN.md)）。
 
+[方方土十根线突破反手的规则与回测](docs/fangfangtu.md) 已独立接入。用 `python -m engine.fangfangtu --out results/fangfangtu` 复现。
+
 ## 怎么跑
 
 ```bash
