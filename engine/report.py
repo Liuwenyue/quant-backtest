@@ -76,7 +76,7 @@ def main() -> None:
     )
     corrected = run(bars)
     print(
-        "Corrected mechanics on this one sample (causal cap, isolated spike, "
+        "Corrected mechanics on this one sample (causal cap, current-bar spike screen, "
         "entry-bar high/low stops, early-close window) are not a replacement baseline: "
         f"{len(corrected)} trades, stop-fill sum {_pct(corrected['net_stop'].sum())}, "
         f"close-fill sum {_pct(corrected['net_close'].sum())} at 0.03% per side."
@@ -113,12 +113,7 @@ def _print_engine_checks(bars, corrected) -> None:
     positions = sorted(set(grid_positions(bars, stride=30)).union(int(i) for i in spike))
     look = lookahead_report(bars, positions)
     assert_no_lookahead(look)
-    cutoffs = int(look["spike_cutoff"].sum())
-    print(
-        f"Truncation check on {len(look)} cuts: residuals are inside the predeclared "
-        f"range (exact 0, except {cutoffs} isolated-spike cutoff cut(s) where the next "
-        "close is missing). This is not a new baseline."
-    )
+    print(f"Truncation check on {len(look)} cuts with exact zero residuals including suspect bars.")
     print("Startup window, with the ATR(14) and volume SMA(20) guard versus without it:")
     print(startup_comparison(bars).to_string(index=False))
     perf = describe_performance(bars, corrected)

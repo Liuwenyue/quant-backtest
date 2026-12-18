@@ -41,18 +41,21 @@ def same_day_median_cap(volume: pd.Series, dates: pd.Series, multiple: float = C
     return pd.Series(np.minimum(volume.to_numpy(), multiple * med.to_numpy()), index=volume.index)
 
 
+def _session_median(volume: pd.Series, dates: pd.Series) -> pd.Series:
+    med = np.empty(len(volume), dtype=float)
+    raw = volume.to_numpy(dtype=float)
+    # A date slice may retain its original index. NumPy needs positions.
+    for pos in dates.groupby(dates, sort=False, dropna=False).indices.values():
+        med[pos] = expanding_median(raw[pos])
+    return pd.Series(med, index=volume.index)
+
+
 def causal_expanding_cap(volume: pd.Series, dates: pd.Series, multiple: float = CAP_MULTIPLE) -> pd.Series:
     """Cap at `multiple` times the expanding median through the current bar.
 
     Earlier bars are not revised when later volume arrives.
     """
-    cleaned = np.empty(len(volume), dtype=float)
-    raw = volume.to_numpy(dtype=float)
-    for _, idx in dates.groupby(dates).groups.items():
-        pos = np.fromiter(idx, dtype=int)
-        med = expanding_median(raw[pos])
-        cleaned[pos] = np.minimum(raw[pos], multiple * med)
-    return pd.Series(cleaned, index=volume.index)
+    return np.minimum(volume, multiple * _session_median(volume, dates))
 
 
 def prior_day_median_cap(volume: pd.Series, dates: pd.Series, multiple: float = CAP_MULTIPLE) -> pd.Series:
@@ -74,44 +77,17 @@ def flag_revert_spikes(
     revert_fraction: float = SPIKE_REVERT_FRACTION,
     volume_multiple: float = SPIKE_VOLUME_MULTIPLE,
 ) -> pd.Series:
-    """Flag a one-bar jump that the next bar gives back, on modest volume.
-
-    The confirming bar is not itself flagged. 'Modest' means the bar's raw
-    volume is at most `volume_multiple` times the expanding median through
-    that bar, so a real high-volume move is left in place.
-    """
-    flags = np.zeros(len(df), dtype=bool)
-    close = df["close"].to_numpy(dtype=float)
-    raw = df["vol_raw"].to_numpy(dtype=float)
-    dates = df["date"].astype(str)
-    for _, idx in dates.groupby(dates).groups.items():
-        pos = np.fromiter(idx, dtype=int)
-        if len(pos) < 3:
-            continue
-        med = expanding_median(raw[pos])
-        opens = df["open"].to_numpy(dtype=float)
-        for k in range(1, len(pos) - 1):
-            i = pos[k]
-            prev = close[pos[k - 1]]
-            # The dirty print is judged by whether the next bar's open gives it back.
-            # A volume cap will not see this: the bundled example prints near the median.
-            nxt = opens[pos[k + 1]]
-            now = close[i]
-            if prev == 0 or not np.isfinite(prev):
-                continue
-            move = now / prev - 1.0
-            if abs(move) < jump:
-                continue
-            span = now - prev
-            if span == 0:
-                continue
-            reverted = (now - nxt) / span
-            if reverted < revert_fraction:
-                continue
-            if raw[i] > volume_multiple * med[k]:
-                continue
-            flags[i] = True
-    return pd.Series(flags, index=df.index, name="isolated_spike")
+    """Retrospective audit only. Reversion uses the following open."""
+    previous = df.groupby("date")["close"].shift()
+    following = df.groupby("date")["open"].shift(-1)
+    move = df["close"] - previous
+    med = _session_median(df["vol_raw"], df["date"])
+    flags = (
+        ((move / previous).abs() >= jump)
+        & ((df["close"] - following) / move >= revert_fraction)
+        & (df["vol_raw"] <= volume_multiple * med)
+    )
+    return flags.rename("isolated_spike")
 
 
 def assert_single_feed(df: pd.DataFrame) -> None:
@@ -148,11 +124,10 @@ def capped_volume(
 
 
 def prepare_prices(df: pd.DataFrame, *, cap_multiple: float = CAP_MULTIPLE) -> pd.DataFrame:
-    """Return a frame with causal volume and spike-neutral prices for indicators.
+    """Screen the finished bar for a large intrabar move on modest volume.
 
-    Original OHLC columns are kept. Execution prices used for stops ignore an
-    isolated spike's high and close. The open of that bar is left as printed,
-    because the bad print in the bundled example is the high and the close.
+    Only indicators and new signals use the screen. A standing order can
+    execute before the close reveals a suspect print, so fills use raw OHLC.
     """
     assert_single_feed(df)
     from engine.snapshot import SNAPSHOT_COLUMNS, assert_snapshot_identity
@@ -161,16 +136,11 @@ def prepare_prices(df: pd.DataFrame, *, cap_multiple: float = CAP_MULTIPLE) -> p
         assert_snapshot_identity(df)
     out = df.copy()
     out["date"] = out["date"].astype(str)
-    out["isolated_spike"] = flag_revert_spikes(out)
-    prev_close = out.groupby("date")["close"].shift(1)
-    out["exec_open"] = out["open"]
-    out["exec_high"] = out["high"]
-    out["exec_low"] = out["low"]
-    out["exec_close"] = out["close"]
-    spike = out["isolated_spike"] & prev_close.notna()
-    out.loc[spike, "exec_high"] = prev_close[spike]
-    out.loc[spike, "exec_low"] = prev_close[spike]
-    out.loc[spike, "exec_close"] = prev_close[spike]
-    out["vol_causal"] = causal_expanding_cap(out["vol_raw"], out["date"], cap_multiple)
+    median = _session_median(out["vol_raw"], out["date"])
+    move = (out["close"] / out["open"] - 1.0).abs()
+    out["isolated_spike"] = (move >= SPIKE_JUMP) & (out["vol_raw"] <= SPIKE_VOLUME_MULTIPLE * median)
+    for column in ("open", "high", "low", "close"):
+        out[f"exec_{column}"] = out[column]
+    out["vol_causal"] = np.minimum(out["vol_raw"], cap_multiple * median)
     out["vol_lookahead"] = same_day_median_cap(out["vol_raw"], out["date"], cap_multiple)
     return out

@@ -46,9 +46,7 @@ REGIME_UP = 0.01
 REGIME_DOWN = -0.01
 TRAIN_SESSIONS = 10
 
-# Truncation residuals must be exactly 0. engine/lookahead.py documents the
-# only exception: the isolated-spike bar when the cut removes its confirming
-# close. This is not an economic tolerance band.
+# Every prefix must agree, including on a suspect bar.
 LOOKAHEAD_ATOL = 0.0
 
 # Slippage and spread stress, fixed before any result on this sample is read.

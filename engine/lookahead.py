@@ -6,12 +6,7 @@ the same bar in the full frame. freqtrade is not imported. Its helper is
 bound to a strategy class and a trading stack, and this backtest does not
 place orders.
 
-Residuals must be exactly 0 (``LOOKAHEAD_ATOL``). One exception is predeclared,
-not fitted: an isolated spike is confirmed by the next bar's close. When the
-cut falls on that bar, the confirming close is absent, so ATR, VWAP, momentum,
-and the signal on that bar may differ. The volume SMA and the causal volume
-do not use the next close, so their residual is still 0. Any other non-zero
-residual fails the check.
+Residuals must be exactly 0 (LOOKAHEAD_ATOL), including on suspect bars.
 """
 
 from __future__ import annotations
@@ -24,7 +19,7 @@ from engine.constants import LOOKAHEAD_ATOL, SIGNAL_START, VOLUME_MULTIPLE
 from engine.session import session_ends
 from engine.warmup import warmup_start_index
 
-PRICE_COLUMNS = ("atr", "vwap", "mom15")
+PRICE_COLUMNS = ("atr", "vwap", "mom15", "isolated_spike", "exec_high", "exec_low", "exec_close")
 VOLUME_COLUMNS = ("vol_sma20", "vol_causal")
 
 
@@ -129,11 +124,9 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
         trunc_signal = signal_array(trunc, ends_trunc)
         signal_gap = full_signal[: len(trunc)] != trunc_signal
         last_pos = len(trunc) - 1
-        cutoff = bool(full["isolated_spike"].iloc[last_pos]) and not bool(trunc["isolated_spike"].iloc[last_pos])
         record = {
             "cut": int(cut),
             "rows_compared": int(len(trunc)),
-            "spike_cutoff": cutoff,
             "window_mismatch": window_mismatch,
             "interior_signal_mismatches": int(np.sum(signal_gap[:-1])) if last_pos else 0,
             "last_signal_mismatch": int(bool(signal_gap[-1])),
@@ -147,7 +140,7 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
 
 
 def violations(report: pd.DataFrame, atol: float = LOOKAHEAD_ATOL) -> pd.DataFrame:
-    """Rows outside a zero residual, aside from the predeclared spike-cut exception."""
+    """Reject residuals anywhere in the prefix, including its final bar."""
     if report.empty:
         return report
     bad_labels = []
@@ -159,7 +152,7 @@ def violations(report: pd.DataFrame, atol: float = LOOKAHEAD_ATOL) -> pd.DataFra
         )
         volume_bad = any(row[f"last_{name}"] > atol for name in VOLUME_COLUMNS)
         price_bad = any(row[f"last_{name}"] > atol for name in PRICE_COLUMNS) or row["last_signal_mismatch"] > 0
-        if interior_bad or volume_bad or (price_bad and not bool(row["spike_cutoff"])):
+        if interior_bad or volume_bad or price_bad:
             bad_labels.append(label)
     return report.loc[bad_labels]
 

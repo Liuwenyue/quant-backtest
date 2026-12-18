@@ -1,4 +1,4 @@
-"""Corrected engine: causal volume, isolated spikes, executable stops.
+"""Corrected engine: causal volume, current-bar spike screen, executable stops.
 
 Rules are the frozen v2 set. Nothing here searches thresholds, stops, or
 blackout dates for a higher sample sum. Circuit breakers default to off and
@@ -56,24 +56,29 @@ def add_features(
         out["vol_signal"] = out["vol_lookahead"]
     else:
         out["vol_signal"] = out["vol_causal"]
-    out["typ"] = (out["exec_high"] + out["exec_low"] + out["exec_close"]) / 3.0
+    # The open is already known, even on the first bar of a session.
+    suspect = out["isolated_spike"]
+    high = out["high"].mask(suspect, out["open"])
+    low = out["low"].mask(suspect, out["open"])
+    close = out["close"].mask(suspect, out["open"])
+    out["typ"] = (high + low + close) / 3.0
     out["pv"] = out["typ"] * out["vol_signal"]
     out["vwap"] = out.groupby("date")["pv"].cumsum() / out.groupby("date")["vol_signal"].cumsum()
-    prev = out["exec_close"].shift(1)
+    prev = close.shift(1)
     tr = pd.concat(
         [
-            (out["exec_high"] - out["exec_low"]).abs(),
-            (out["exec_high"] - prev).abs(),
-            (out["exec_low"] - prev).abs(),
+            (high - low).abs(),
+            (high - prev).abs(),
+            (low - prev).abs(),
         ],
         axis=1,
     ).max(axis=1)
     atr_min = 1 if partial_warmup else ATR_WINDOW
     vol_min = 1 if partial_warmup else VOL_SMA_WINDOW
     out["atr"] = tr.rolling(ATR_WINDOW, min_periods=atr_min).mean()
-    out["atr_pct"] = out["atr"] / out["exec_close"]
+    out["atr_pct"] = out["atr"] / close
     out["thresh"] = np.maximum(threshold, ATR_MULTIPLE * out["atr_pct"])
-    out["mom15"] = out["exec_close"] / out["exec_close"].shift(MOM_WINDOW) - 1.0
+    out["mom15"] = close / close.shift(MOM_WINDOW) - 1.0
     out.loc[out["date"].to_numpy() != out["date"].shift(MOM_WINDOW).to_numpy(), "mom15"] = np.nan
     out["vol_sma20"] = out["vol_signal"].rolling(VOL_SMA_WINDOW, min_periods=vol_min).mean()
     return out

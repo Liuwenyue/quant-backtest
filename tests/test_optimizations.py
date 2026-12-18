@@ -102,10 +102,10 @@ def test_readme_keeps_locked_wording():
     assert "engine` 包目录" in chinese
 
 
-def test_spike_cutoff_is_the_only_predeclared_nonzero():
+def test_even_a_spike_cutoff_requires_zero_residuals():
     assert LOOKAHEAD_ATOL == 0.0
-    allowed = pd.DataFrame([_zero_row(spike_cutoff=True, last_atr=1.0, last_signal_mismatch=1)])
-    assert violations(allowed).empty
+    spike_error = pd.DataFrame([_zero_row(spike_cutoff=True, last_atr=1.0, last_signal_mismatch=1)])
+    assert not violations(spike_error).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=False, last_atr=1.0)])).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=True, last_vol_sma20=1.0)])).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=True, interior_vwap=1.0)])).empty
@@ -149,11 +149,10 @@ def test_truncated_indicators_match_on_a_short_frame_and_on_the_sample():
     positions = sorted(set(positions).union(range(80)))
     report = lookahead_report(bars, positions)
     assert_no_lookahead(report)
-    # The known spike bar is in the grid, so the exception is actually visited.
-    assert bool(report["spike_cutoff"].any())
-    spike_rows = report[report["spike_cutoff"]]
-    assert (spike_rows["last_vol_sma20"] == 0).all()
-    assert (spike_rows["last_vol_causal"] == 0).all()
+    spike = bars.index[(bars["date"] == "2026-11-10") & (bars["time"] == "13:00")][0]
+    spike_rows = report[report["cut"] == spike]
+    assert len(spike_rows) == 1
+    assert (spike_rows.filter(regex="^last_") == 0).all().all()
 
 
 def test_warmup_guard_blocks_the_startup_window_and_leaves_this_sample_unchanged():
