@@ -23,7 +23,7 @@ export default {
     traded: "有成交的交易日",
     buyHold: "买入持有",
     buyHoldNote: "engine.evaluate.buy_and_hold：第一根开盘到最后一根收盘。这是一段持有，不是交易收益的加总。",
-    spikes: "引擎标出的孤立尖刺",
+    spikes: "收盘时标记的可疑跳变",
   },
   overview: {
     title: "总览",

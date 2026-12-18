@@ -23,7 +23,7 @@ export default {
     traded: "Sessions with trades",
     buyHold: "Buy and hold",
     buyHoldNote: "engine.evaluate.buy_and_hold: first bar open to last bar close. One holding period, not a sum of trades.",
-    spikes: "Isolated spikes flagged by the engine",
+    spikes: "Suspect jumps flagged at bar close",
   },
   overview: {
     title: "Overview",
