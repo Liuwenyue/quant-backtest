@@ -26,6 +26,8 @@
 
 [V10 多周期背景、短线与波段出场、固定规则验证](docs/fangfangtu-v10.md) · `python -m engine.fangfangtu_compare --v10 --panel history`
 
+[V11 入场过滤与分批退出，逐笔对照 V10.4](docs/fangfangtu-v11.md) · `python -m engine.fangfangtu_compare --v11 --panel history`
+
 ## 怎么跑
 
 ```bash

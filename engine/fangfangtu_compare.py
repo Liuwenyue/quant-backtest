@@ -28,6 +28,7 @@ from engine.fangfangtu_patterns import VERSIONS, replay
 from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
 from engine.fangfangtu_v10 import V10
+from engine.fangfangtu_v11 import VERSIONS as V11
 
 
 def evaluate(
@@ -39,7 +40,9 @@ def evaluate(
     exits=False,
     dynamic=False,
     multi=False,
+    quality=False,
 ):
+    multi = multi or quality
     versions = TIMED if journal is not None else VERSIONS
     if decisions is not None:
         if journal is None:
@@ -48,7 +51,7 @@ def evaluate(
         if dynamic:
             versions = fangfangtu_exits.DYNAMIC
         if multi:
-            versions = V10
+            versions = V11 if quality else V10
     days = []
     records = []
     omitted = []
@@ -78,7 +81,7 @@ def evaluate(
                     levels = background.prior_range(previous, symbol, day)
                     if exits or dynamic or multi:
                         result = fangfangtu_exits.replay(
-                            rows, levels, dynamic=dynamic, multi=multi
+                            rows, levels, dynamic=dynamic, multi=multi, quality=quality
                         )
                     else:
                         result = background.replay(rows, levels)
@@ -235,7 +238,9 @@ def run(
     exits=False,
     dynamic=False,
     multi=False,
+    quality=False,
 ):
+    multi = multi or quality
     context = context or exits or dynamic or multi
     frames, calendar, manifest = load_panel(panel, cache, out)
     journal = [] if timed or context else None
@@ -248,10 +253,11 @@ def run(
         exits=exits,
         dynamic=dynamic,
         multi=multi,
+        quality=quality,
     )
     versions = background.CONTEXT if context else TIMED if timed else VERSIONS
     if multi:
-        versions = V10
+        versions = V11 if quality else V10
     elif dynamic:
         versions = fangfangtu_exits.DYNAMIC
     elif exits:
@@ -289,12 +295,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation", "bridge", "november"],
+        choices=[
+            "history",
+            "recent",
+            "both",
+            "validation",
+            "bridge",
+            "november",
+            "early_nov",
+        ],
         default="history",
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--v11",
+        action="store_true",
+        help="V11 quality filters and runners against V10.4",
+    )
     mode.add_argument(
         "--v10", action="store_true", help="Compare multi-timeframe context with V9.5"
     )
@@ -309,14 +328,18 @@ if __name__ == "__main__":
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
-    if args.panel in PANELS and not args.v10:
-        parser.error("Use --v10 for the holdouts")
-    if args.panel == "validation" and not (args.dynamic or args.v10):
-        parser.error("validation is a complete-case diagnostic for --dynamic or --v10")
+    if args.panel in PANELS and not (args.v10 or args.v11):
+        parser.error("Use --v10 or --v11 for the holdouts")
+    if args.panel == "validation" and not (args.dynamic or args.v10 or args.v11):
+        parser.error(
+            "validation is a complete-case diagnostic for --dynamic, --v10 or --v11"
+        )
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-v10"
+            "results/fft-v11"
+            if args.v11
+            else "results/fft-v10"
             if args.v10
             else "results/fft-dynamic"
             if args.dynamic
@@ -337,4 +360,5 @@ if __name__ == "__main__":
             exits=args.exits,
             dynamic=args.dynamic,
             multi=args.v10,
+            quality=args.v11,
         )

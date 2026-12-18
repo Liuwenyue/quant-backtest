@@ -1,0 +1,2 @@
+date,symbol,side,valid_from,V10.4,V11.1,V11.2,V11.3,V11.4,V11.5,V11.6,legs_ok,edge_ok,ema_ok,pattern_ok,trap_ok,first_rejection,runner_delta
+2026-11-27,AAPL,short,12:00,-0.0007396765092045,-0.0007396765092045,-0.0007396765092045,,,,,True,True,False,False,False,ema_ok,

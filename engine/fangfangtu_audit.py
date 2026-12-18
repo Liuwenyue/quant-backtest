@@ -26,7 +26,10 @@ def verify_order(r, tape, clock):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
-    if r.version.startswith(("V6", "V7", "V8", "V9", "V10")) or r.version == "V4":
+    if (
+        r.version.startswith(("V6", "V7", "V8", "V9", "V10", "V11"))
+        or r.version == "V4"
+    ):
         first, fail = clock[r.first_bar], clock[r.failure_bar]
         assert first < fail < start
         assert (
@@ -38,7 +41,7 @@ def verify_order(r, tape, clock):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith(("V6", "V7", "V8", "V9", "V10")):
+    if r.version.startswith(("V6", "V7", "V8", "V9", "V10", "V11")):
         structure = round(r.structure_stop * 10000) * side
         assert structure < min(lows[first - 5 : start])
         assert stop == max(channel, structure)
@@ -208,6 +211,52 @@ def verify_multi(r, tape, start, side):
     assert r.style_cost_ok == ((reward - risk - 400) * 10000 >= 12 * abs(entry))
 
 
+def verify_quality(r, blocks, side, entry):
+    """Check V11 price tests independently, using completed minute blocks only."""
+    hi, lo = (1, 2) if side == 1 else (2, 1)
+    h, l = blocks[:, :, hi].max(axis=1), blocks[:, :, lo].min(axis=1)
+    o, c = blocks[:, 0, 0], blocks[:, -1, 3]
+    a, b = int(r.first_index), int(r.failed_index)
+    assert 3 <= a < b < len(c)
+    pivot = l[a - 1]
+    bounce = max(h[a:b])
+    low = min(l[b:])
+    w = slice(-13, -1)
+    amplitude = sum(h[w] - l[w]) / 12
+    assert r.legs_ok == all(
+        d >= amplitude / 2
+        for d in (max(h[a - 3 : a - 1]) - pivot, bounce - pivot, bounce - low)
+    )
+    assert r.edge_ok == (r.regime != "range" or 3 * entry <= 2 * min(l[w]) + max(h[w]))
+    ema = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
+    above = l > ema
+    count = anchor = 0
+    for j in range(5, len(c)):
+        if above[j - 5 : j + 1].all():
+            anchor = anchor + 1 if j >= 6 and above[j - 6] else 6
+            count = 0
+        elif anchor and above[j - 1] and not above[j]:
+            count += 1
+    assert (r.clear_bars, r.ema_touch, r.ema_reclaim) == (
+        anchor,
+        count,
+        c[-1] > ema[-1],
+    )
+    assert r.ema_ok == (
+        r.regime == "range" or not count or (count < 3 and c[-1] > ema[-1])
+    )
+    gap = any(
+        c[i] > o[i]
+        and 3 * c[i] >= 2 * h[i] + l[i]
+        and min(c[i], min(l[i + 1 :])) > max(h[i - 6 : i])
+        for i in range(max(6, len(c) - 12), len(c) - 1)
+    )
+    micro = abs(low - pivot) <= amplitude / 4 and bounce - pivot >= amplitude / 2
+    assert (r.gap_open, r.micro_double, r.recovered) == (gap, micro, c[-1] > pivot)
+    assert r.pattern_ok == (r.regime != "broad" or r.always_in == side or gap or micro)
+    assert r.trap_ok == (r.always_in == side or gap or c[-1] > pivot)
+
+
 def verify_context(r, tape, clock, previous):
     """Only minutes strictly before order activation may determine the screen."""
     start = clock[r.valid_from]
@@ -312,6 +361,10 @@ def verify_context(r, tape, clock, previous):
         assert isclose(r.net_room_r, ratio, abs_tol=1e-12)
         if hasattr(r, "open_bias") and r.cost_ok:
             verify_multi(r, tape, start, side)
+            if hasattr(r, "first_index") and all(
+                (r.opening_ok, r.higher_ok, r.always_ok, r.climax_ok)
+            ):
+                verify_quality(r, tape[:start].reshape(-1, 5, 4) * side, side, entry)
         assert r.cost_ok == (ratio >= 1 or isclose(ratio, 1, abs_tol=1e-12, rel_tol=0))
 
 
@@ -327,7 +380,7 @@ def verify_managed_exit(r, tape, clock, screen):
     prior = q[start - 65 : start - 5]
     half = full = None
     kind = screen.regime
-    if r.version.startswith("V10"):
+    if r.version.startswith(("V10", "V11")):
         for key in (
             "open_bias",
             "dir15",
@@ -338,6 +391,27 @@ def verify_managed_exit(r, tape, clock, screen):
             "bias_age",
         ):
             assert getattr(screen, key) == getattr(r, key)
+    if r.version.startswith("V11"):
+        assert (
+            clock[r.first_bar] == screen.first_index * 5
+            and clock[r.failure_bar] == screen.failed_index * 5
+        )
+        for key in (
+            "first_index",
+            "failed_index",
+            "ema_touch",
+            "clear_bars",
+            "ema_reclaim",
+            "gap_open",
+            "micro_double",
+            "recovered",
+            "legs_ok",
+            "edge_ok",
+            "ema_ok",
+            "pattern_ok",
+            "trap_ok",
+        ):
+            assert getattr(r, key) == getattr(screen, key)
     if r.version in ("V10.5", "V10_cross"):
         kind = screen.style
         if kind == "scalp":
@@ -373,10 +447,11 @@ def verify_managed_exit(r, tape, clock, screen):
     # Compare the first possible fill for each leg, including gap and stop priority.
     taken = None
     swing = None
-    strict = r.version in ("V8_cross", "V9_cross", "V10_cross")
+    strict = r.version in ("V8_cross", "V9_cross", "V10_cross", "V11_cross")
+    runner = r.version in ("V11.6", "V11_only6", "V11_cross")
     stage = (
         5
-        if r.version == "V9_cross" or r.version.startswith("V10")
+        if r.version == "V9_cross" or r.version.startswith(("V10", "V11"))
         else int(r.version[-1])
         if r.version.startswith("V9.")
         else 0
@@ -435,8 +510,19 @@ def verify_managed_exit(r, tape, clock, screen):
                         and 3 * y <= max(recent[:, hi]) + 2 * min(recent[:, lo])
                     ):
                         action = "failed_entry"
+                    elif (
+                        runner
+                        and taken is not None
+                        and touched is None
+                        and y < half
+                        and y < recent[0, 0]
+                        and 3 * y <= max(recent[:, hi]) + 2 * min(recent[:, lo])
+                    ):
+                        action = "lost_midpoint"
             if (
-                trend or kind in ("tight", "breakout", "swing")
+                trend
+                or (runner and taken is not None)
+                or kind in ("tight", "breakout", "swing")
             ) and block >= start + 15:
                 left, center, right = np.split(q[block - 15 : block], 3)
                 pivot = min(center[:, lo])
@@ -525,6 +611,25 @@ def verify_availability(screens, trades, versions):
                 )
                 n = 5 if v == "V10_cross" else int(v[-1])
                 eligible = eligible and row.cost_ok and all(gates[:n])
+            if v.startswith("V11") and eligible:
+                eligible = (
+                    row.cost_ok
+                    and row.opening_ok
+                    and row.higher_ok
+                    and row.always_ok
+                    and row.climax_ok
+                )
+                if eligible:
+                    gates = [
+                        row.legs_ok,
+                        row.edge_ok,
+                        row.ema_ok,
+                        row.pattern_ok,
+                        row.trap_ok,
+                        True,
+                    ]
+                    n = 6 if v == "V11_cross" else int(v[-1])
+                    eligible = gates[n - 1] if "only" in v else all(gates[:n])
             allowed = eligible and row.valid_from > busy.get(key, "")
             status = row.submitted
             assert pd.notna(status) == allowed
@@ -543,7 +648,7 @@ def audit(panel, cache, out):
     screens = None
     if "V7" in set(stats.version):
         screens = pd.read_csv(out / f"{panel}_decisions.csv")
-        if "V8" in set(stats.version) or "V10.5" in set(stats.version):
+        if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
             verify_availability(screens, trades, stats.version.unique())
         screen_days = screens.groupby(["symbol", "date"]).indices
         keys = ["symbol", "date", "valid_from", "side", "entry_stop", "initial_stop"]
@@ -591,7 +696,7 @@ def audit(panel, cache, out):
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
-                if r.version.startswith(("V8", "V9", "V10")):
+                if r.version.startswith(("V8", "V9", "V10", "V11")):
                     verify_managed_exit(r, tape, clock, references[r.valid_from])
                 else:
                     verify_exit(r, tape, clock)
@@ -614,7 +719,7 @@ def audit(panel, cache, out):
     filled = orders[orders.status == "filled"].rename(
         columns={"event_time": "entry_time", "fill": "entry"}
     )
-    if "V8" in set(stats.version) or "V10.5" in set(stats.version):
+    if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
         keys.extend(
             [
                 "valid_from",
@@ -630,7 +735,7 @@ def audit(panel, cache, out):
     sides = np.where(trades.side == "long", 1, -1)
     net = ((trades.exit / trades.entry - 1) * sides - 0.0006) * trades.fraction
     np.testing.assert_allclose(net, trades.net, rtol=0, atol=1e-12)
-    if "V8" in set(stats.version) or "V10.5" in set(stats.version):
+    if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
         gross = (trades.exit / trades.entry - 1) * sides * trades.fraction
         tick = (
             (trades.exit - sides * 0.01) / (trades.entry + sides * 0.01) - 1
@@ -671,7 +776,15 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("results/fft-timing"))
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation", "bridge", "november"],
+        choices=[
+            "history",
+            "recent",
+            "both",
+            "validation",
+            "bridge",
+            "november",
+            "early_nov",
+        ],
         default="history",
     )
     args = parser.parse_args()

@@ -1,4 +1,4 @@
-"""Paired week resampling and trade concentration for the V7–V9 comparisons."""
+"""Paired week resampling and trade concentration for the V7–V11 comparisons."""
 
 from __future__ import annotations
 
@@ -250,12 +250,111 @@ def multi_diagnostics(t, curves, decisions, keys, panel, out):
     print(panel, rows[-1])
 
 
+def quality_diagnostics(t, curves, decisions, keys, panel, out):
+    """Separate gate rejections from position overlap and runner repricing."""
+    versions = ["V10.4", *(f"V11.{i}" for i in range(1, 7))]
+    gates = ["legs_ok", "edge_ok", "ema_ok", "pattern_ok", "trap_ok"]
+    fields = ["entry_time", "entry", "fraction", "exit_time", "exit", "reason", "net"]
+    tables = {
+        v: t[t.version == v].set_index(keys, verify_integrity=True)[fields]
+        for v in versions
+    }
+    baseline = tables[versions[0]]
+    paired = pd.concat(
+        {v: df[["net"]] for v, df in tables.items()}, axis=1
+    ).sort_index()
+    paired.columns = versions
+    paired = paired.join(decisions.set_index(keys, verify_integrity=True)[gates])
+    paired["first_rejection"] = ""
+    eligible = decisions["legs_ok"].notna()
+    stages = []
+    for v, gate in zip(versions, [None, *gates, None], strict=True):
+        group = tables[v]
+        common = baseline.index.intersection(group.index)
+        cols = fields[:3] if v == "V11.6" else fields
+        if len(common):
+            pd.testing.assert_frame_equal(
+                baseline.loc[common, cols], group.loc[common, cols], check_exact=True
+            )
+        before = int(eligible.sum())
+        if gate:
+            eligible &= decisions[gate].eq(True)
+            paired.loc[
+                paired.first_rejection.eq("") & paired[gate].eq(False),
+                "first_rejection",
+            ] = gate
+        removed = (
+            paired.loc[paired.first_rejection.eq(gate), "V10.4"]
+            if gate
+            else baseline.net.iloc[:0]
+        )
+        status = decisions[v + "_status"]
+        stages.append(
+            {
+                "version": v,
+                "gate": gate,
+                "screened_out": before - int(eligible.sum()),
+                "passed": int(eligible.sum()),
+                "orders": int(status.notna().sum()),
+                "trades": len(group),
+                "blocked_winners": int(removed.gt(0).sum()),
+                "blocked_losers": int(removed.lt(0).sum()),
+                "new_vs_base": len(group) - len(common),
+            }
+        )
+    paired["runner_delta"] = paired["V11.6"] - paired["V11.5"]
+    paired.to_csv(out / f"{panel}_paired_trades.csv")
+    pd.DataFrame(stages).to_csv(out / f"{panel}_gates.csv", index=False)
+    rows = []
+    for v in ("V10.4", "V11.6"):
+        focus = t[t.version == v]
+        for symbol in sorted(curves.symbol.unique()):
+            group = focus if symbol == "portfolio" else focus[focus.symbol == symbol]
+            row = {
+                "version": v,
+                "symbol": symbol,
+                "trades": len(group),
+                "best_date": None,
+                "best_symbol": None,
+                "best_net": None,
+                "net_without_best": None,
+            }
+            if group.net.gt(0).any():
+                best = group.net.idxmax()
+                remaining = group.drop(best).groupby("date").net.sum() / (
+                    3 if symbol == "portfolio" else 1
+                )
+                row.update(
+                    best_date=group.at[best, "date"],
+                    best_symbol=group.at[best, "symbol"],
+                    best_net=group.at[best, "net"],
+                    net_without_best=(1 + remaining).prod() - 1,
+                )
+            if (
+                v == "V11.6"
+                and symbol == "portfolio"
+                and panel in ("history", "bridge")
+            ):
+                weeks, (low, high) = paired_weeks(curves, versions=("V10.4", v))
+                row.update(weeks=weeks, delta_low=low, delta_high=high)
+            rows.append(row)
+    pd.DataFrame(rows).to_csv(out / f"{panel}_diagnostics.csv", index=False)
+    commission_sensitivity(t[t.version == "V11.6"]).to_csv(
+        out / f"{panel}_fees.csv", index=False
+    )
+    print(panel, rows[-1])
+
+
 def diagnostics(panel, out):
     def read(name):
         return pd.read_csv(out / f"{panel}_{name}.csv")
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
+    if "V11.6" in set(read("summary").version):
+        return quality_diagnostics(
+            t, read("curves"), read("decisions"), keys, panel, out
+        )
     if "V10.5" in set(read("summary").version):
         return multi_diagnostics(t, read("curves"), read("decisions"), keys, panel, out)
     if "V9.5" in set(read("summary").version):
@@ -295,7 +394,15 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("results/fft-context"))
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation", "bridge", "november"],
+        choices=[
+            "history",
+            "recent",
+            "both",
+            "validation",
+            "bridge",
+            "november",
+            "early_nov",
+        ],
         default="history",
     )
     args = parser.parse_args()

@@ -1,0 +1,8 @@
+version,gate,screened_out,passed,orders,trades,blocked_winners,blocked_losers,new_vs_base
+V10.4,,0,32,32,27,0,0,0
+V11.1,legs_ok,1,31,31,27,0,0,0
+V11.2,edge_ok,0,31,31,27,0,0,0
+V11.3,ema_ok,5,26,26,22,1,4,0
+V11.4,pattern_ok,6,20,20,17,1,4,0
+V11.5,trap_ok,2,18,18,16,0,1,0
+V11.6,,0,18,18,16,0,0,0

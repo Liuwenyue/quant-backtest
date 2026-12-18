@@ -5,12 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from engine import fangfangtu_v10 as v10
+from engine import fangfangtu_v11 as v11
 from engine.constants import TICK_SIZE
 from engine.costs import net_of_commission
 from engine.fangfangtu_context import screen
 from engine.fangfangtu_dynamic import DYNAMIC, FILTERED, STAGES, Rolling, cost_screen
 from engine.fangfangtu_patterns import CENT, SCALE, aggregate, outside
-from engine.fangfangtu_timing import oriented_trigger, protective_stop, simulate, submit
+from engine.fangfangtu_timing import (
+    good_signal,
+    oriented_trigger,
+    protective_stop,
+    simulate,
+    submit,
+)
 from engine.stress import adverse_gross
 
 EXITS = ("V7", "V8_target", "V8_early", "V8", "V8_cross")
@@ -63,6 +70,7 @@ def manage(
     high_first,
     cross,
     rolling=None,
+    runner=False,
 ):
     """Return up to two (minute, raw fill, reason) legs in chronological order."""
     legs = []
@@ -78,7 +86,17 @@ def manage(
                 action = rolling.update(
                     bars[i - 12 : i], side, entry, plan.full, i, initial
                 )
-            if (plan.trail or (rolling and rolling.trail)) and i >= initial + 3:
+                if runner and legs and not action:
+                    last = bars[i - 1].oriented(side)
+                    if (
+                        rolling.touched is None
+                        and last.c < plan.half
+                        and good_signal(last, -1)
+                    ):
+                        action = "lost_midpoint"
+            if (
+                plan.trail or (rolling and rolling.trail) or (runner and legs)
+            ) and i >= initial + 3:
                 a, b, c = (bar.oriented(side) for bar in bars[i - 3 : i])
                 if b.l < min(a.l, c.l) and c.c > b.h:
                     candidate = outside(b.l, -1)
@@ -188,7 +206,7 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             plan = Policy("gap")
         rolling = (
             Rolling(5)
-            if version.startswith("V10")
+            if version.startswith(("V10", "V11"))
             else Rolling(STAGES[version])
             if version in STAGES
             else None
@@ -204,11 +222,12 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             tape,
             early=version != "V8_target",
             high_first=high_first,
-            cross=version in ("V8_cross", "V9_cross", "V10_cross"),
+            cross=version in ("V8_cross", "V9_cross", "V10_cross", "V11_cross"),
+            runner=version in v11.RUNNERS,
             rolling=rolling,
         )
         trades.append(trade(position, plan, legs, times, side))
-        if version.startswith("V10"):
+        if version.startswith(("V10", "V11")):
             trades[-1].update(
                 {
                     k: info[k]
@@ -223,6 +242,8 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
                     )
                 }
             )
+        if version.startswith("V11"):
+            trades[-1].update({k: info[k] for k in v11.FIELDS})
         if rolling:
             trades[-1].update(
                 rolling.fields(times),
@@ -232,12 +253,15 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
     return trades, log
 
 
-def replay(rows, previous, *, dynamic=False, multi=False):
+def replay(rows, previous, *, dynamic=False, multi=False, quality=False):
+    multi = multi or quality
     bars, tape = aggregate(rows)
     times = rows.time.tolist()
     selected, channel, decisions = screen(bars, times, previous)
     deals, alternative, ambiguous, journal = {}, {}, {}, []
-    versions = v10.V10 if multi else DYNAMIC if dynamic else EXITS
+    versions = (
+        v11.VERSIONS if quality else v10.V10 if multi else DYNAMIC if dynamic else EXITS
+    )
     candidates = selected["V7"]
     filtered = {}
     if dynamic or multi:
@@ -258,6 +282,8 @@ def replay(rows, previous, *, dynamic=False, multi=False):
                     info["style_cost_ok"] = cost_screen(
                         info, Policy(info["style"]), order.side
                     )["cost_ok"]
+                    if quality and v10.allowed(info, "V10.4"):
+                        info.update(v11.assess(bars[:i], order, info))
     for v in versions:
         pool = filtered if v in FILTERED else candidates
         if v.startswith("V10"):
@@ -268,6 +294,13 @@ def replay(rows, previous, *, dynamic=False, multi=False):
                     v not in v10.STYLED or info["style_cost_ok"]
                 ):
                     pool[i] = order
+        if v.startswith("V11"):
+            pool = {
+                i: order
+                for i, order in filtered.items()
+                if v10.allowed(decisions[times[i * 5]], "V10.4")
+                and v11.allowed(decisions[times[i * 5]], v)
+            }
         args = (
             v,
             pool,
@@ -284,6 +317,9 @@ def replay(rows, previous, *, dynamic=False, multi=False):
             journal.append(dict(r, version=v))
             decisions[r["valid_from"]][v + "_status"] = r["status"]
     for row in decisions.values():
+        if quality:
+            for field in v11.FIELDS:
+                row.setdefault(field, None)
         for v in versions:
             row.setdefault(v + "_status", None)
         if row["decision"] == "eligible" and row["V7_status"] is None:

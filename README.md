@@ -26,6 +26,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V10 multi-timeframe filters, exit styles and fixed-rule checks](docs/fangfangtu-v10.md) · `python -m engine.fangfangtu_compare --v10 --panel history`
 
+[V11 entry filters and partial exits vs V10.4](docs/fangfangtu-v11.md) · `python -m engine.fangfangtu_compare --v11 --panel history`
+
 ## Run
 
 ```bash

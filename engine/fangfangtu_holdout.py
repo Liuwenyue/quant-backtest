@@ -14,7 +14,7 @@ BASE = (
     "https://huggingface.co/datasets/mito0o852/OHLCV-1m/resolve/"
     "776328445b7ac6e7815ef3a483e9c8ded1eb6d56/data/"
 )
-PANELS = ("bridge", "november")
+PANELS = ("bridge", "november", "early_nov")
 
 
 def clean_panel(raw, calendar):
@@ -67,6 +67,20 @@ def load_holdout(panel, cache, out=None):
                     filters=[("ticker", "in", list(DEFAULT_SYMBOLS))],
                 )
             )
+    elif panel == "early_nov":
+        calendar = grid("2026-11-02", "2026-11-19")
+        url = (
+            "https://huggingface.co/datasets/marilux-data/us-stocks-1min-daily-bars-sample/resolve/"
+            "50e8505e4189485211db93533fe9049ac50a7da2/minute/"
+        )
+        for name, digest in manifest.items():
+            path = cache / name
+            if fetch(path, url + name) != digest:
+                raise ValueError(f"Snapshot mismatch for {name}")
+            df = pd.read_csv(path, parse_dates=["datetime_et"])
+            df["timestamp"] = df.datetime_et.dt.tz_localize(NY)
+            df["ticker"] = name.split("_")[0]
+            parts.append(df)
     elif panel == "november":
         calendar = grid("2026-11-20", "2026-11-27")
         for name, digest in manifest.items():
