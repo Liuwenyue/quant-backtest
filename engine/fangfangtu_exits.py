@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from engine import fangfangtu_v10 as v10
 from engine.constants import TICK_SIZE
 from engine.costs import net_of_commission
 from engine.fangfangtu_context import screen
@@ -112,7 +113,7 @@ def manage(
                 if entry > stop:
                     stop, reason = entry, "breakeven"
             if plan.full is not None and (x > plan.full if cross else x >= plan.full):
-                if rolling and rolling.stage >= 2:
+                if rolling and rolling.stage >= 2 and plan.kind != "scalp":
                     if rolling.touched is None:
                         rolling.touched = i
                         if rolling.stage >= 3 and not legs:
@@ -177,10 +178,21 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             if version == "V8_early"
             else policy(bars[:i], side, info, entry)
         )
+        if version in v10.STYLED:
+            if info["style"] == "swing":
+                plan = Policy("swing", trail=True)
+            else:
+                plan = Policy("scalp", full=v10.scalp_target(info, side))
         # A gap beyond a resting target cannot realize a pre-entry gain.
         if plan.full is not None and plan.full <= entry:
             plan = Policy("gap")
-        rolling = Rolling(STAGES[version]) if version in STAGES else None
+        rolling = (
+            Rolling(5)
+            if version.startswith("V10")
+            else Rolling(STAGES[version])
+            if version in STAGES
+            else None
+        )
         legs = manage(
             plan,
             side,
@@ -192,10 +204,25 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             tape,
             early=version != "V8_target",
             high_first=high_first,
-            cross=version in ("V8_cross", "V9_cross"),
+            cross=version in ("V8_cross", "V9_cross", "V10_cross"),
             rolling=rolling,
         )
         trades.append(trade(position, plan, legs, times, side))
+        if version.startswith("V10"):
+            trades[-1].update(
+                {
+                    k: info[k]
+                    for k in (
+                        "open_bias",
+                        "dir15",
+                        "dir60",
+                        "always_in",
+                        "bias_age",
+                        "phase",
+                        "style",
+                    )
+                }
+            )
         if rolling:
             trades[-1].update(
                 rolling.fields(times),
@@ -205,15 +232,15 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
     return trades, log
 
 
-def replay(rows, previous, *, dynamic=False):
+def replay(rows, previous, *, dynamic=False, multi=False):
     bars, tape = aggregate(rows)
     times = rows.time.tolist()
     selected, channel, decisions = screen(bars, times, previous)
     deals, alternative, ambiguous, journal = {}, {}, {}, []
-    versions = DYNAMIC if dynamic else EXITS
+    versions = v10.V10 if multi else DYNAMIC if dynamic else EXITS
     candidates = selected["V7"]
     filtered = {}
-    if dynamic:
+    if dynamic or multi:
         for i, order in candidates.items():
             info = decisions[times[i * 5]]
             limit = policy(
@@ -225,10 +252,25 @@ def replay(rows, previous, *, dynamic=False):
             info.update(cost_screen(info, limit, order.side))
             if info["cost_ok"]:
                 filtered[i] = order
+                if multi:
+                    info.update(v10.assess(bars[:i], order.side))
+                    # V10.5 uses the nearest V7 obstacle as the gross room proxy.
+                    info["style_cost_ok"] = cost_screen(
+                        info, Policy(info["style"]), order.side
+                    )["cost_ok"]
     for v in versions:
+        pool = filtered if v in FILTERED else candidates
+        if v.startswith("V10"):
+            pool = {}
+            for i, order in filtered.items():
+                info = decisions[times[i * 5]]
+                if v10.allowed(info, v) and (
+                    v not in v10.STYLED or info["style_cost_ok"]
+                ):
+                    pool[i] = order
         args = (
             v,
-            filtered if v in FILTERED else candidates,
+            pool,
             channel,
             bars,
             tape,

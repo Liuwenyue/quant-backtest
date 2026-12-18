@@ -1,0 +1,5 @@
+symbol,trades,scalp,swing,best_date,best_symbol,best_net,net_without_best,weeks,overall_low,overall_high,style_low,style_high
+AAPL,6,4,2,,,,,,,,,
+GOOGL,8,7,1,,,,,,,,,
+NVDA,16,13,3,2025-01-28,NVDA,0.0068068506567561,-0.02288179350684727,,,,,
+portfolio,30,24,6,2025-01-28,NVDA,0.0068068506567561,-0.01539089512217462,32.0,-0.018271888212365597,0.003468964738074414,-0.020119625691238912,-0.001036980518503612

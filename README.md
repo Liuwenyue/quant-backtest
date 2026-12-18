@@ -24,6 +24,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V9 rolling context, entry costs and three-stock results](docs/fangfangtu-dynamic.md) · `python -m engine.fangfangtu_compare --dynamic --panel history`
 
+[V10 multi-timeframe filters, exit styles and fixed-rule checks](docs/fangfangtu-v10.md) · `python -m engine.fangfangtu_compare --v10 --panel history`
+
 ## Run
 
 ```bash

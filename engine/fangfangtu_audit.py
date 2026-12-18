@@ -26,7 +26,7 @@ def verify_order(r, tape, clock):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
-    if r.version.startswith(("V6", "V7", "V8", "V9")) or r.version == "V4":
+    if r.version.startswith(("V6", "V7", "V8", "V9", "V10")) or r.version == "V4":
         first, fail = clock[r.first_bar], clock[r.failure_bar]
         assert first < fail < start
         assert (
@@ -38,7 +38,7 @@ def verify_order(r, tape, clock):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith(("V6", "V7", "V8", "V9")):
+    if r.version.startswith(("V6", "V7", "V8", "V9", "V10")):
         structure = round(r.structure_stop * 10000) * side
         assert structure < min(lows[first - 5 : start])
         assert stop == max(channel, structure)
@@ -125,6 +125,87 @@ def classify(hh, ll, closes, opens):
             direction = 0
             kind = "congestion" if 6 * (max(hh) - min(ll)) <= sum(hh - ll) else "range"
     return kind, direction
+
+
+def verify_multi(r, tape, start, side):
+    """Rebuild V10 clocks and trend state from the signal cutoff in raw minutes."""
+
+    def direction(q):
+        op, hi, lo, cl = q[0, 0], max(q[:, 1]), min(q[:, 2]), q[-1, 3]
+        if 2 * abs(cl - op) < hi - lo:
+            return 0
+        if cl > op and 3 * cl >= 2 * hi + lo:
+            return 1
+        return -1 if cl < op and 3 * cl <= 2 * lo + hi else 0
+
+    opening = 0
+    if start >= 90:
+        opening = direction(tape[:90])
+        if (
+            opening * (2 * tape[start - 1, 3] - max(tape[:90, 1]) - min(tape[:90, 2]))
+            <= 0
+        ):
+            opening = 0
+    assert r.open_bias == opening and r.opening_ok == (opening != -side)
+    fast, slow = [
+        direction(tape[start - start % n - n : start - start % n]) for n in (15, 60)
+    ]
+    assert (r.dir15, r.dir60) == (fast, slow) and r.higher_ok == (
+        fast != -side or slow != -side
+    )
+    a = tape[:start].reshape(-1, 5, 4)
+    hi, lo = a[:, :, 1].max(axis=1), a[:, :, 2].min(axis=1)
+    op, cl = a[:, 0, 0], a[:, -1, 3]
+    ema = pd.Series(cl).ewm(span=20, adjust=False).mean().to_numpy()
+    up = (cl > op) & (3 * cl >= 2 * hi + lo)
+    down = (cl < op) & (3 * cl <= hi + 2 * lo)
+    bias = 0
+    origin = None
+    for i in range(7, len(a)):
+        old = bias
+        if (
+            up[i - 1 : i + 1].all()
+            and cl[i] > cl[i - 1] > max(hi[i - 7 : i - 1])
+            and cl[i] > ema[i]
+        ):
+            bias = 1
+        elif (
+            down[i - 1 : i + 1].all()
+            and cl[i] < cl[i - 1] < min(lo[i - 7 : i - 1])
+            and cl[i] < ema[i]
+        ):
+            bias = -1
+        elif bias and np.all(bias * (cl[i - 1 : i + 1] - ema[i - 1 : i + 1]) < 0):
+            bias = 0
+        if old != bias:
+            origin = i
+    age = len(a) - origin if bias else 0
+    assert (r.always_in, r.bias_age) == (bias, age) and r.always_ok == (bias != -side)
+    label = (
+        "neutral"
+        if not bias
+        else "early"
+        if age <= 6
+        else "middle"
+        if age <= 12
+        else "late"
+    )
+    if age > 12:
+        strong, edge = (up, hi) if bias > 0 else (down, -lo)
+        for i in range(len(a) - 3, len(a)):
+            if (
+                strong[i]
+                and edge[i] > max(edge[i - 10 : i])
+                and 5 * (hi[i] - lo[i]) >= sum(hi[i - 10 : i] - lo[i - 10 : i])
+            ):
+                label = "climax"
+    assert r.phase == label and r.climax_ok == (label != "climax" or bias != side)
+    swing = (0 < age <= 12 and bias == side) or (bias == 0 and fast == slow == side)
+    assert r.style == ("swing" if swing else "scalp")
+    entry = round(r.entry_stop * 10000) * side
+    risk = entry - round(r.initial_stop * 10000) * side
+    reward = round(r.target * 10000) * side // 100 * 100 - entry
+    assert r.style_cost_ok == ((reward - risk - 400) * 10000 >= 12 * abs(entry))
 
 
 def verify_context(r, tape, clock, previous):
@@ -229,6 +310,8 @@ def verify_context(r, tape, clock, previous):
         expenses = 200 + abs(entry) * 0.0006
         ratio = (reward - expenses) / (risk + expenses)
         assert isclose(r.net_room_r, ratio, abs_tol=1e-12)
+        if hasattr(r, "open_bias") and r.cost_ok:
+            verify_multi(r, tape, start, side)
         assert r.cost_ok == (ratio >= 1 or isclose(ratio, 1, abs_tol=1e-12, rel_tol=0))
 
 
@@ -244,7 +327,24 @@ def verify_managed_exit(r, tape, clock, screen):
     prior = q[start - 65 : start - 5]
     half = full = None
     kind = screen.regime
-    if r.version == "V8_early":
+    if r.version.startswith("V10"):
+        for key in (
+            "open_bias",
+            "dir15",
+            "dir60",
+            "always_in",
+            "phase",
+            "style",
+            "bias_age",
+        ):
+            assert getattr(screen, key) == getattr(r, key)
+    if r.version in ("V10.5", "V10_cross"):
+        kind = screen.style
+        if kind == "scalp":
+            full = sign * round(screen.target * 10000) // 100 * 100
+            if full <= entry:
+                kind, full = "gap", None
+    elif r.version == "V8_early":
         kind = "original"
     elif kind == "breakout":
         box = prior[:50]
@@ -273,10 +373,10 @@ def verify_managed_exit(r, tape, clock, screen):
     # Compare the first possible fill for each leg, including gap and stop priority.
     taken = None
     swing = None
-    strict = r.version in ("V8_cross", "V9_cross")
+    strict = r.version in ("V8_cross", "V9_cross", "V10_cross")
     stage = (
         5
-        if r.version == "V9_cross"
+        if r.version == "V9_cross" or r.version.startswith("V10")
         else int(r.version[-1])
         if r.version.startswith("V9.")
         else 0
@@ -335,7 +435,9 @@ def verify_managed_exit(r, tape, clock, screen):
                         and 3 * y <= max(recent[:, hi]) + 2 * min(recent[:, lo])
                     ):
                         action = "failed_entry"
-            if (trend or kind in ("tight", "breakout")) and block >= start + 15:
+            if (
+                trend or kind in ("tight", "breakout", "swing")
+            ) and block >= start + 15:
                 left, center, right = np.split(q[block - 15 : block], 3)
                 pivot = min(center[:, lo])
                 if pivot < min(min(left[:, lo]), min(right[:, lo])) and right[
@@ -366,7 +468,7 @@ def verify_managed_exit(r, tape, clock, screen):
                 taken = m
                 half_reason = "midpoint"
             if full is not None and p >= full + strict:
-                if stage < 2:
+                if stage < 2 or kind == "scalp":
                     px, reason = full, "measured" if kind == "breakout" else "target"
                     break
                 if touched is None:
@@ -413,6 +515,16 @@ def verify_availability(screens, trades, versions):
             eligible = row.decision in ("eligible", "in_position")
             if v in ("V8_cost", "V9.5", "V9_cross"):
                 eligible = eligible and row.cost_ok
+            if v.startswith("V10"):
+                gates = (
+                    row.opening_ok,
+                    row.higher_ok,
+                    row.always_ok,
+                    row.climax_ok,
+                    row.style_cost_ok,
+                )
+                n = 5 if v == "V10_cross" else int(v[-1])
+                eligible = eligible and row.cost_ok and all(gates[:n])
             allowed = eligible and row.valid_from > busy.get(key, "")
             status = row.submitted
             assert pd.notna(status) == allowed
@@ -431,7 +543,7 @@ def audit(panel, cache, out):
     screens = None
     if "V7" in set(stats.version):
         screens = pd.read_csv(out / f"{panel}_decisions.csv")
-        if "V8" in set(stats.version):
+        if "V8" in set(stats.version) or "V10.5" in set(stats.version):
             verify_availability(screens, trades, stats.version.unique())
         screen_days = screens.groupby(["symbol", "date"]).indices
         keys = ["symbol", "date", "valid_from", "side", "entry_stop", "initial_stop"]
@@ -479,7 +591,7 @@ def audit(panel, cache, out):
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
-                if r.version.startswith(("V8", "V9")):
+                if r.version.startswith(("V8", "V9", "V10")):
                     verify_managed_exit(r, tape, clock, references[r.valid_from])
                 else:
                     verify_exit(r, tape, clock)
@@ -502,7 +614,7 @@ def audit(panel, cache, out):
     filled = orders[orders.status == "filled"].rename(
         columns={"event_time": "entry_time", "fill": "entry"}
     )
-    if "V8" in set(stats.version):
+    if "V8" in set(stats.version) or "V10.5" in set(stats.version):
         keys.extend(
             [
                 "valid_from",
@@ -518,7 +630,7 @@ def audit(panel, cache, out):
     sides = np.where(trades.side == "long", 1, -1)
     net = ((trades.exit / trades.entry - 1) * sides - 0.0006) * trades.fraction
     np.testing.assert_allclose(net, trades.net, rtol=0, atol=1e-12)
-    if "V8" in set(stats.version):
+    if "V8" in set(stats.version) or "V10.5" in set(stats.version):
         gross = (trades.exit / trades.entry - 1) * sides * trades.fraction
         tick = (
             (trades.exit - sides * 0.01) / (trades.entry + sides * 0.01) - 1
@@ -559,7 +671,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("results/fft-timing"))
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation"],
+        choices=["history", "recent", "both", "validation", "bridge", "november"],
         default="history",
     )
     args = parser.parse_args()

@@ -24,6 +24,8 @@
 
 [V9 持仓中重判背景、成本过滤和三股回测](docs/fangfangtu-dynamic.md) · `python -m engine.fangfangtu_compare --dynamic --panel history`
 
+[V10 多周期背景、短线与波段出场、固定规则验证](docs/fangfangtu-v10.md) · `python -m engine.fangfangtu_compare --v10 --panel history`
+
 ## 怎么跑
 
 ```bash

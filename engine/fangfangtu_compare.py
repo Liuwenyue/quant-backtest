@@ -23,13 +23,22 @@ from engine.fangfangtu_expand import (
     valid_days,
     yahoo,
 )
+from engine.fangfangtu_holdout import PANELS, load_holdout
 from engine.fangfangtu_patterns import VERSIONS, replay
 from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
+from engine.fangfangtu_v10 import V10
 
 
 def evaluate(
-    frames, calendar, *, journal=None, decisions=None, exits=False, dynamic=False
+    frames,
+    calendar,
+    *,
+    journal=None,
+    decisions=None,
+    exits=False,
+    dynamic=False,
+    multi=False,
 ):
     versions = TIMED if journal is not None else VERSIONS
     if decisions is not None:
@@ -38,6 +47,8 @@ def evaluate(
         versions = fangfangtu_exits.EXITS if exits else background.CONTEXT
         if dynamic:
             versions = fangfangtu_exits.DYNAMIC
+        if multi:
+            versions = V10
     days = []
     records = []
     omitted = []
@@ -65,8 +76,10 @@ def evaluate(
                     deals, alternative, ambiguous, log = timed_replay(day, rows)
                 else:
                     levels = background.prior_range(previous, symbol, day)
-                    if exits or dynamic:
-                        result = fangfangtu_exits.replay(rows, levels, dynamic=dynamic)
+                    if exits or dynamic or multi:
+                        result = fangfangtu_exits.replay(
+                            rows, levels, dynamic=dynamic, multi=multi
+                        )
                     else:
                         result = background.replay(rows, levels)
                     deals, alternative, ambiguous, log, details = result
@@ -171,6 +184,8 @@ def common_sessions(frames, calendar):
 
 
 def load_panel(panel, cache, out=None):
+    if panel in PANELS:
+        return load_holdout(panel, cache, out)
     if panel == "history":
         calendar = grid("2022-08-02", "2024-08-19")
         frames = historical(cache)
@@ -210,8 +225,18 @@ def load_panel(panel, cache, out=None):
     return frames, calendar, manifest
 
 
-def run(panel, cache, out, *, timed=False, context=False, exits=False, dynamic=False):
-    context = context or exits or dynamic
+def run(
+    panel,
+    cache,
+    out,
+    *,
+    timed=False,
+    context=False,
+    exits=False,
+    dynamic=False,
+    multi=False,
+):
+    context = context or exits or dynamic or multi
     frames, calendar, manifest = load_panel(panel, cache, out)
     journal = [] if timed or context else None
     decisions = [] if context else None
@@ -222,9 +247,12 @@ def run(panel, cache, out, *, timed=False, context=False, exits=False, dynamic=F
         decisions=decisions,
         exits=exits,
         dynamic=dynamic,
+        multi=multi,
     )
     versions = background.CONTEXT if context else TIMED if timed else VERSIONS
-    if dynamic:
+    if multi:
+        versions = V10
+    elif dynamic:
         versions = fangfangtu_exits.DYNAMIC
     elif exits:
         versions = fangfangtu_exits.EXITS
@@ -261,12 +289,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation"],
+        choices=["history", "recent", "both", "validation", "bridge", "november"],
         default="history",
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--v10", action="store_true", help="Compare multi-timeframe context with V9.5"
+    )
     mode.add_argument(
         "--dynamic", action="store_true", help="Compare V8 and rolling V9 rules"
     )
@@ -278,12 +309,16 @@ if __name__ == "__main__":
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
-    if args.panel == "validation" and not args.dynamic:
-        parser.error("validation is a complete-case diagnostic for --dynamic only")
+    if args.panel in PANELS and not args.v10:
+        parser.error("Use --v10 for the holdouts")
+    if args.panel == "validation" and not (args.dynamic or args.v10):
+        parser.error("validation is a complete-case diagnostic for --dynamic or --v10")
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-dynamic"
+            "results/fft-v10"
+            if args.v10
+            else "results/fft-dynamic"
             if args.dynamic
             else "results/fft-exits"
             if args.exits
@@ -301,4 +336,5 @@ if __name__ == "__main__":
             context=args.context,
             exits=args.exits,
             dynamic=args.dynamic,
+            multi=args.v10,
         )

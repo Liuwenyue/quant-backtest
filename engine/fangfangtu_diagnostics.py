@@ -179,12 +179,85 @@ def dynamic_diagnostics(t, curves, keys, panel, out):
     print(panel, result)
 
 
+def multi_diagnostics(t, curves, decisions, keys, panel, out):
+    versions = ["V9.5", "V10.1", "V10.2", "V10.3", "V10.4", "V10.5"]
+    focus = t[t.version == "V10.5"]
+    fields = ["entry_time", "entry", "fraction", "exit_time", "exit", "reason", "net"]
+    tables = {
+        v: t[t.version == v].set_index(keys, verify_integrity=True)[fields]
+        for v in versions
+    }
+    paired = pd.concat(tables, axis=1).sort_index()
+    paired.columns = ["_".join(c) for c in paired.columns]
+    for v in versions[:-1]:
+        common = tables[v].index.intersection(tables["V10.5"].index)
+        pd.testing.assert_frame_equal(
+            tables[v].loc[common, fields[:3]],
+            tables["V10.5"].loc[common, fields[:3]],
+            check_exact=True,
+        )
+    paired["style_delta"] = paired["V10.5_net"] - paired["V10.4_net"]
+    paired.to_csv(out / f"{panel}_paired_trades.csv")
+    rows = []
+    for symbol in [*sorted(curves.symbol.unique())]:
+        group = focus if symbol == "portfolio" else focus[focus.symbol == symbol]
+        row = {
+            "symbol": symbol,
+            "trades": len(group),
+            "scalp": int(group["style"].eq("scalp").sum()),
+            "swing": int(group["style"].eq("swing").sum()),
+        }
+        if group.net.gt(0).any():
+            best = group.net.idxmax()
+            remaining = group.drop(best).groupby("date").net.sum() / (
+                3 if symbol == "portfolio" else 1
+            )
+            row.update(
+                best_date=group.at[best, "date"],
+                best_symbol=group.at[best, "symbol"],
+                best_net=group.at[best, "net"],
+                net_without_best=(1 + remaining).prod() - 1,
+            )
+        if symbol == "portfolio" and panel in ("history", "bridge"):
+            for version, key in [("V9.5", "overall"), ("V10.4", "style")]:
+                weeks, (low, high) = paired_weeks(curves, versions=(version, "V10.5"))
+                row.update(weeks=weeks)
+                row[key + "_low"], row[key + "_high"] = low, high
+        rows.append(row)
+    pd.DataFrame(rows).to_csv(out / f"{panel}_diagnostics.csv", index=False)
+    commission_sensitivity(focus).to_csv(out / f"{panel}_fees.csv", index=False)
+    stages = []
+    eligible = decisions.cost_ok.eq(True)
+    for version, gate in zip(
+        versions,
+        [None, "opening_ok", "higher_ok", "always_ok", "climax_ok", "style_cost_ok"],
+        strict=True,
+    ):
+        before = int(eligible.sum())
+        if gate:
+            eligible &= decisions[gate].eq(True)
+        status = decisions[version + "_status"]
+        stages.append(
+            {
+                "version": version,
+                "screened_out": before - int(eligible.sum()),
+                "passed": int(eligible.sum()),
+                "orders": int(status.notna().sum()),
+                "trades": int((status == "filled").sum()),
+            }
+        )
+    pd.DataFrame(stages).to_csv(out / f"{panel}_gates.csv", index=False)
+    print(panel, rows[-1])
+
+
 def diagnostics(panel, out):
     def read(name):
         return pd.read_csv(out / f"{panel}_{name}.csv")
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
+    if "V10.5" in set(read("summary").version):
+        return multi_diagnostics(t, read("curves"), read("decisions"), keys, panel, out)
     if "V9.5" in set(read("summary").version):
         return dynamic_diagnostics(t, read("curves"), keys, panel, out)
     exits = "V8" in set(t.version)
@@ -222,7 +295,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("results/fft-context"))
     parser.add_argument(
         "--panel",
-        choices=["history", "recent", "both", "validation"],
+        choices=["history", "recent", "both", "validation", "bridge", "november"],
         default="history",
     )
     args = parser.parse_args()
