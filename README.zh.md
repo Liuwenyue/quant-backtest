@@ -28,6 +28,8 @@
 
 [V11 入场过滤与分批退出，逐笔对照 V10.4](docs/fangfangtu-v11.md) · `python -m engine.fangfangtu_compare --v11 --panel history`
 
+[V12 分行情判断二次入场、趋势退出与 1R 止盈对照](docs/fangfangtu-v12.md) · `python -m engine.fangfangtu_compare --v12 --panel history`
+
 ## 怎么跑
 
 ```bash

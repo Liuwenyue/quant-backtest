@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from engine import fangfangtu_v10 as v10
 from engine import fangfangtu_v11 as v11
+from engine import fangfangtu_v12 as v12
 from engine.constants import TICK_SIZE
 from engine.costs import net_of_commission
 from engine.fangfangtu_context import screen
@@ -71,6 +72,8 @@ def manage(
     cross,
     rolling=None,
     runner=False,
+    patient=False,
+    fixed=False,
 ):
     """Return up to two (minute, raw fill, reason) legs in chronological order."""
     legs = []
@@ -86,6 +89,13 @@ def manage(
                 action = rolling.update(
                     bars[i - 12 : i], side, entry, plan.full, i, initial
                 )
+                if (
+                    patient
+                    and rolling.touched is None
+                    and i >= initial + 2
+                    and action in (None, "failed_entry")
+                ):
+                    action = "lost_ema" if v12.lost_ema(bars[:i], side) else None
                 if runner and legs and not action:
                     last = bars[i - 1].oriented(side)
                     if (
@@ -114,6 +124,7 @@ def manage(
             return [*legs, (m, op, reason if side * op <= stop else action)]
         if (
             early
+            and not (patient and rolling and rolling.touched is None)
             and m == 5 * (initial + 2)
             and all(side * b.c < entry for b in bars[initial : initial + 2])
         ):
@@ -131,6 +142,8 @@ def manage(
                 if entry > stop:
                     stop, reason = entry, "breakeven"
             if plan.full is not None and (x > plan.full if cross else x >= plan.full):
+                if fixed:
+                    return [(m, side * plan.full, "one_r")]
                 if rolling and rolling.stage >= 2 and plan.kind != "scalp":
                     if rolling.touched is None:
                         rolling.touched = i
@@ -204,9 +217,14 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
         # A gap beyond a resting target cannot realize a pre-entry gain.
         if plan.full is not None and plan.full <= entry:
             plan = Policy("gap")
+        if version in v12.FIXED:
+            # Place the first cent limit at or beyond 1R using the actual fill.
+            risk = entry - side * round(position["initial_stop"] * SCALE)
+            target = -((-(entry + risk)) // CENT) * CENT
+            plan = Policy(plan.kind, full=target, trail=plan.trail)
         rolling = (
             Rolling(5)
-            if version.startswith(("V10", "V11"))
+            if version.startswith(("V10", "V11", "V12"))
             else Rolling(STAGES[version])
             if version in STAGES
             else None
@@ -222,12 +240,22 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
             tape,
             early=version != "V8_target",
             high_first=high_first,
-            cross=version in ("V8_cross", "V9_cross", "V10_cross", "V11_cross"),
+            cross=version
+            in (
+                "V8_cross",
+                "V9_cross",
+                "V10_cross",
+                "V11_cross",
+                "V12_cross",
+                "V12_1R_cross",
+            ),
+            fixed=version in v12.FIXED,
             runner=version in v11.RUNNERS,
+            patient=version in v12.PATIENT and info["setup_context"] == "trend",
             rolling=rolling,
         )
         trades.append(trade(position, plan, legs, times, side))
-        if version.startswith(("V10", "V11")):
+        if version.startswith(("V10", "V11", "V12")):
             trades[-1].update(
                 {
                     k: info[k]
@@ -242,8 +270,12 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
                     )
                 }
             )
-        if version.startswith("V11"):
+        if version.startswith(("V11", "V12")):
             trades[-1].update({k: info[k] for k in v11.FIELDS})
+        if version.startswith("V12") or (
+            version == v12.BASE and "setup_context" in info
+        ):
+            trades[-1].update({k: info[k] for k in v12.FIELDS})
         if rolling:
             trades[-1].update(
                 rolling.fields(times),
@@ -253,14 +285,25 @@ def execute(version, orders, channel, bars, tape, times, decisions, *, high_firs
     return trades, log
 
 
-def replay(rows, previous, *, dynamic=False, multi=False, quality=False):
+def replay(
+    rows, previous, *, dynamic=False, multi=False, quality=False, adaptive=False
+):
+    quality = quality or adaptive
     multi = multi or quality
     bars, tape = aggregate(rows)
     times = rows.time.tolist()
     selected, channel, decisions = screen(bars, times, previous)
     deals, alternative, ambiguous, journal = {}, {}, {}, []
     versions = (
-        v11.VERSIONS if quality else v10.V10 if multi else DYNAMIC if dynamic else EXITS
+        v12.VERSIONS
+        if adaptive
+        else v11.VERSIONS
+        if quality
+        else v10.V10
+        if multi
+        else DYNAMIC
+        if dynamic
+        else EXITS
     )
     candidates = selected["V7"]
     filtered = {}
@@ -284,6 +327,8 @@ def replay(rows, previous, *, dynamic=False, multi=False, quality=False):
                     )["cost_ok"]
                     if quality and v10.allowed(info, "V10.4"):
                         info.update(v11.assess(bars[:i], order, info))
+                        if adaptive:
+                            info.update(v12.assess(bars[i - 1], order.side, info))
     for v in versions:
         pool = filtered if v in FILTERED else candidates
         if v.startswith("V10"):
@@ -294,12 +339,13 @@ def replay(rows, previous, *, dynamic=False, multi=False, quality=False):
                     v not in v10.STYLED or info["style_cost_ok"]
                 ):
                     pool[i] = order
-        if v.startswith("V11"):
+        if v.startswith(("V11", "V12")):
+            check = v12.allowed if v.startswith("V12") else v11.allowed
             pool = {
                 i: order
                 for i, order in filtered.items()
                 if v10.allowed(decisions[times[i * 5]], "V10.4")
-                and v11.allowed(decisions[times[i * 5]], v)
+                and check(decisions[times[i * 5]], v)
             }
         args = (
             v,
@@ -317,6 +363,9 @@ def replay(rows, previous, *, dynamic=False, multi=False, quality=False):
             journal.append(dict(r, version=v))
             decisions[r["valid_from"]][v + "_status"] = r["status"]
     for row in decisions.values():
+        if adaptive:
+            for field in v12.FIELDS:
+                row.setdefault(field, None)
         if quality:
             for field in v11.FIELDS:
                 row.setdefault(field, None)

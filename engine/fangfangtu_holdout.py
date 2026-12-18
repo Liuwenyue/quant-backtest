@@ -14,7 +14,7 @@ BASE = (
     "https://huggingface.co/datasets/mito0o852/OHLCV-1m/resolve/"
     "776328445b7ac6e7815ef3a483e9c8ded1eb6d56/data/"
 )
-PANELS = ("bridge", "november", "early_nov")
+PANELS = ("bridge", "november", "early_nov", "july")
 
 
 def clean_panel(raw, calendar):
@@ -54,8 +54,12 @@ def load_holdout(panel, cache, out=None):
     )
     manifest = json.loads(pinned.read_text())
     parts = []
-    if panel == "bridge":
-        calendar = grid("2024-08-20", "2025-03-27")
+    if panel in ("bridge", "july"):
+        calendar = (
+            grid("2024-08-20", "2025-03-27")
+            if panel == "bridge"
+            else grid("2022-07-18", "2022-07-29")
+        )
         for name, digest in manifest.items():
             path = cache / name
             if fetch(path, BASE + name + "?download=true") != digest:
@@ -114,5 +118,10 @@ def load_holdout(panel, cache, out=None):
     frames, coverage = clean_panel(pd.concat(parts, ignore_index=True), calendar)
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
+        if panel == "july":
+            _, full_month = clean_panel(
+                pd.concat(parts, ignore_index=True), grid("2022-07-01", "2022-07-29")
+            )
+            full_month.to_csv(out / "july_month.csv", index=False)
         coverage.to_csv(out / f"{panel}_coverage.csv", index=False)
     return frames, calendar, manifest

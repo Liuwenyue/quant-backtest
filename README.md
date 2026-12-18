@@ -28,6 +28,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V11 entry filters and partial exits vs V10.4](docs/fangfangtu-v11.md) · `python -m engine.fangfangtu_compare --v11 --panel history`
 
+[V12 regime filters, trend exits and 1R sensitivity](docs/fangfangtu-v12.md) · `python -m engine.fangfangtu_compare --v12 --panel history`
+
 ## Run
 
 ```bash

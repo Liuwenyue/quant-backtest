@@ -1,4 +1,4 @@
-"""Paired week resampling and trade concentration for the V7–V11 comparisons."""
+"""Paired week resampling and trade concentration for the V7–V12 comparisons."""
 
 from __future__ import annotations
 
@@ -345,12 +345,89 @@ def quality_diagnostics(t, curves, decisions, keys, panel, out):
     print(panel, rows[-1])
 
 
+def adaptive_diagnostics(t, curves, paths, keys, panel, out):
+    """Pair entries by order window. Excursions are audit outputs only."""
+    base = "V11_only4"
+    versions = [base, "V12.1", "V12.2", "V12.3", "V12_1R", "V12_1R_cross"]
+    tables = {
+        v: t[t.version.eq(v)].set_index(keys, verify_integrity=True) for v in versions
+    }
+    paired = pd.concat(
+        {v: frame.net for v, frame in tables.items()}, axis=1
+    ).sort_index()
+    entry_fields = ["entry_time", "entry", "fraction", "initial_stop"]
+    for frame in tables.values():
+        common = tables[base].index.intersection(frame.index)
+        if len(common):
+            pd.testing.assert_frame_equal(
+                tables[base].loc[common, entry_fields],
+                frame.loc[common, entry_fields],
+                check_exact=True,
+            )
+    for v in ("V12.3", "V12_1R", "V12_1R_cross"):
+        paired[v + "_exit"] = tables[v].reason
+    paired["exit_delta"] = paired["V12.3"] - paired["V12.2"]
+    paired["target_delta"] = paired["V12_1R"] - paired["V12.3"]
+    paired["queue_delta"] = paired["V12_1R_cross"] - paired["V12_1R"]
+    paired.to_csv(out / f"{panel}_paired_trades.csv")
+    rows = []
+    for v in versions:
+        subset = paths[paths.version.eq(v)]
+        pd.testing.assert_index_equal(
+            subset.set_index(keys).index.sort_values(),
+            tables[v].index.sort_values(),
+            exact=False,
+        )
+        for symbol in sorted(curves.symbol.unique()):
+            group = (
+                subset if symbol == "portfolio" else subset[subset.symbol.eq(symbol)]
+            )
+            row = {
+                "version": v,
+                "symbol": symbol,
+                "trades": len(group),
+                "wins": int(group.net.gt(0).sum()),
+                "reached_r": int(group.mfe_r.ge(1).sum()),
+                "lost_after_r": int((group.mfe_r.ge(1) & group.net.lt(0)).sum()),
+                "median_mfe_r": group.mfe_r.median() if len(group) else None,
+                "median_mae_r": group.mae_r.median() if len(group) else None,
+                "mean_net_r": group.net_r.mean() if len(group) else None,
+                "best_date": None,
+                "best_symbol": None,
+                "net_without_best": None,
+            }
+            if group.net.gt(0).any():
+                best = group.net.idxmax()
+                remaining = group.drop(best).groupby("date").net.sum() / (
+                    3 if symbol == "portfolio" else 1
+                )
+                row.update(
+                    best_date=group.at[best, "date"],
+                    best_symbol=group.at[best, "symbol"],
+                    net_without_best=(1 + remaining).prod() - 1,
+                )
+            if (
+                v == "V12.3"
+                and symbol == "portfolio"
+                and panel in ("history", "bridge")
+            ):
+                weeks, (low, high) = paired_weeks(curves, versions=(base, v))
+                row.update(weeks=weeks, delta_low=low, delta_high=high)
+            rows.append(row)
+    pd.DataFrame(rows).to_csv(out / f"{panel}_diagnostics.csv", index=False)
+    print(panel, "audited entries", len(paired))
+
+
 def diagnostics(panel, out):
     def read(name):
         return pd.read_csv(out / f"{panel}_{name}.csv")
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
+    if "V12.3" in set(read("summary").version):
+        return adaptive_diagnostics(
+            t, read("curves"), read("excursions"), keys, panel, out
+        )
     if "V11.6" in set(read("summary").version):
         return quality_diagnostics(
             t, read("curves"), read("decisions"), keys, panel, out
@@ -402,6 +479,7 @@ if __name__ == "__main__":
             "bridge",
             "november",
             "early_nov",
+            "july",
         ],
         default="history",
     )

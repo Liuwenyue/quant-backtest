@@ -29,6 +29,7 @@ from engine.fangfangtu_timing import TIMED
 from engine.fangfangtu_timing import replay as timed_replay
 from engine.fangfangtu_v10 import V10
 from engine.fangfangtu_v11 import VERSIONS as V11
+from engine.fangfangtu_v12 import VERSIONS as V12
 
 
 def evaluate(
@@ -41,7 +42,9 @@ def evaluate(
     dynamic=False,
     multi=False,
     quality=False,
+    adaptive=False,
 ):
+    quality = quality or adaptive
     multi = multi or quality
     versions = TIMED if journal is not None else VERSIONS
     if decisions is not None:
@@ -51,7 +54,7 @@ def evaluate(
         if dynamic:
             versions = fangfangtu_exits.DYNAMIC
         if multi:
-            versions = V11 if quality else V10
+            versions = V12 if adaptive else V11 if quality else V10
     days = []
     records = []
     omitted = []
@@ -81,7 +84,12 @@ def evaluate(
                     levels = background.prior_range(previous, symbol, day)
                     if exits or dynamic or multi:
                         result = fangfangtu_exits.replay(
-                            rows, levels, dynamic=dynamic, multi=multi, quality=quality
+                            rows,
+                            levels,
+                            dynamic=dynamic,
+                            multi=multi,
+                            quality=quality,
+                            adaptive=adaptive,
                         )
                     else:
                         result = background.replay(rows, levels)
@@ -239,7 +247,9 @@ def run(
     dynamic=False,
     multi=False,
     quality=False,
+    adaptive=False,
 ):
+    quality = quality or adaptive
     multi = multi or quality
     context = context or exits or dynamic or multi
     frames, calendar, manifest = load_panel(panel, cache, out)
@@ -254,10 +264,16 @@ def run(
         dynamic=dynamic,
         multi=multi,
         quality=quality,
+        adaptive=adaptive,
     )
+    if adaptive:
+        # Keep the same trade schema even in panels with no V11/V12 fills.
+        for field in (*fangfangtu_exits.v11.FIELDS, *fangfangtu_exits.v12.FIELDS):
+            if field not in trades:
+                trades[field] = None
     versions = background.CONTEXT if context else TIMED if timed else VERSIONS
     if multi:
-        versions = V11 if quality else V10
+        versions = V12 if adaptive else V11 if quality else V10
     elif dynamic:
         versions = fangfangtu_exits.DYNAMIC
     elif exits:
@@ -303,12 +319,16 @@ if __name__ == "__main__":
             "bridge",
             "november",
             "early_nov",
+            "july",
         ],
         default="history",
     )
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--v12", action="store_true", help="Regime-specific entries and EMA exits"
+    )
     mode.add_argument(
         "--v11",
         action="store_true",
@@ -328,16 +348,20 @@ if __name__ == "__main__":
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
-    if args.panel in PANELS and not (args.v10 or args.v11):
-        parser.error("Use --v10 or --v11 for the holdouts")
-    if args.panel == "validation" and not (args.dynamic or args.v10 or args.v11):
+    if args.panel in PANELS and not (args.v10 or args.v11 or args.v12):
+        parser.error("Use --v10 or --v11 or --v12 for the holdouts")
+    if args.panel == "validation" and not (
+        args.dynamic or args.v10 or args.v11 or args.v12
+    ):
         parser.error(
-            "validation is a complete-case diagnostic for --dynamic, --v10 or --v11"
+            "validation is a complete-case diagnostic for --dynamic, --v10 or --v11 or --v12"
         )
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
         out = args.out or Path(
-            "results/fft-v11"
+            "results/fft-v12"
+            if args.v12
+            else "results/fft-v11"
             if args.v11
             else "results/fft-v10"
             if args.v10
@@ -361,4 +385,5 @@ if __name__ == "__main__":
             dynamic=args.dynamic,
             multi=args.v10,
             quality=args.v11,
+            adaptive=args.v12,
         )

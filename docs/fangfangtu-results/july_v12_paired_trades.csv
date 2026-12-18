@@ -1,0 +1,2 @@
+date,symbol,side,valid_from,V11_only4,V12.1,V12.2,V12.3,V12_1R,V12_1R_cross,V12.3_exit,V12_1R_exit,V12_1R_cross_exit,exit_delta,target_delta,queue_delta
+2022-07-20,NVDA,long,11:10,-0.0034823329942352,-0.0034823329942352,-0.0034823329942352,-0.0034823329942352,-0.0034823329942352,-0.0034823329942352,structure,structure,structure,0.0,0.0,0.0
