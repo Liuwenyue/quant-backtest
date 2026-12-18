@@ -1,10 +1,13 @@
 """Offline Eastmoney fixtures use the server collector's UTC end stamps."""
 
+import json
+
 import pandas as pd
 import pytest
 
 from engine.backtest import add_features, raw_signals, run
 from engine.data import load_bars, load_eastmoney, sha256
+from engine.eastmoney import main, report
 from engine.lookahead import assert_no_lookahead, lookahead_report
 from engine.snapshot import assert_snapshot_identity
 
@@ -94,8 +97,25 @@ def test_clock_horizons_and_next_open_execution(tmp_path, minutes):
     assert (trade.entry, trade.entry_idx, trade.exit_idx) == (102, signal + 1, signal + horizon)
     assert trade.reason_stop == "time"
     assert trade.net_stop == pytest.approx(-0.0006)
+    assert report(bars)["stop_net_sum_pct_by_one_way_rate"] == {
+        "0.03%": -0.06, "0.05%": -0.10, "0.10%": -0.20,
+    }
     with pytest.raises(ValueError, match="contiguous"):
         run(bars.drop(index=2))
     if minutes > 1:
         with pytest.raises(ValueError, match="divisible"):
             run(bars, hold=14)
+
+
+def test_cli_distinguishes_zero_trades_from_inspection(tmp_path, capsys):
+    path = snapshot(tmp_path, "1m", ["2026-11-25T14:31Z"])
+    main(["ABC", "--root", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert result["sha256"] == sha256(path)
+    assert result["trades"] == 0
+    assert result["stop_net_sum_pct_by_one_way_rate"]["0.03%"] == 0
+    snapshot(tmp_path, "1d", ["2026-11-24T16:00Z"])
+    main(["ABC", "--root", str(tmp_path), "--interval", "1d"])
+    daily = json.loads(capsys.readouterr().out)
+    assert daily["mode"] == "inspect"
+    assert "trades" not in daily
