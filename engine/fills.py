@@ -13,11 +13,15 @@ from engine.constants import HOLD_BARS, STOP, TARGET
 
 
 def _level_hit(side: int, entry: float, open_: float, high: float, low: float, close: float, stop: float, target: float, mode: str):
+    # The open precedes either intrabar extreme. A marketable target
+    # receives its limit without assuming any price improvement.
     if side == 1:
         stop_px = entry * (1.0 - stop)
         target_px = entry * (1.0 + target)
         if open_ <= stop_px:
             return open_, "gap_stop"
+        if open_ >= target_px:
+            return target_px, "target"
         stop_hit = low <= stop_px
         target_hit = high >= target_px
     else:
@@ -25,6 +29,8 @@ def _level_hit(side: int, entry: float, open_: float, high: float, low: float, c
         target_px = entry * (1.0 - target)
         if open_ >= stop_px:
             return open_, "gap_stop"
+        if open_ <= target_px:
+            return target_px, "target"
         stop_hit = high >= stop_px
         target_hit = low <= target_px
     # Both prints in one bar: the stop is taken. The bar does not say which came first.
@@ -38,13 +44,13 @@ def _level_hit(side: int, entry: float, open_: float, high: float, low: float, c
 def walk_exit(frame, entry_idx: int, side: int, day: str, mode: str, stop: float = STOP, target: float = TARGET, hold: int = HOLD_BARS):
     """Return (exit_idx, exit_price, reason) or None if the trade cannot complete."""
     entry = float(frame.iloc[entry_idx]["exec_open"])
-    last_idx = None
-    last_close = None
-    for j in range(entry_idx, entry_idx + hold + 1):
-        if j >= len(frame) or str(frame.iloc[j]["date"]) != day:
-            break
-        # Time stop is the close of the last held bar, not an extra stop check past the hold.
+    # Count the entry bar. A truncated file cannot cause an early time exit.
+    for j in range(entry_idx, entry_idx + hold):
+        if j >= len(frame):
+            return None
         bar = frame.iloc[j]
+        if str(bar["date"]) != day:
+            return None
         hit = _level_hit(
             side,
             entry,
@@ -59,10 +65,6 @@ def walk_exit(frame, entry_idx: int, side: int, day: str, mode: str, stop: float
         if hit is not None:
             price, reason = hit
             return j, float(price), reason
-        last_idx = j
-        last_close = float(bar["exec_close"])
-        if j == entry_idx:
-            continue
-    if last_idx is None or last_idx == entry_idx:
-        return None
-    return last_idx, float(last_close), "time"
+        if j == entry_idx + hold - 1 or bar.get("session_last", False):
+            return j, float(bar["exec_close"]), "time"
+    return None

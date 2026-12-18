@@ -176,7 +176,7 @@ def test_warmup_guard_blocks_the_startup_window_and_leaves_this_sample_unchanged
     assert list(with_guard["signal_time"]) == list(without["signal_time"])
     assert (with_guard["signal_idx"] >= warmup_start_index()).all()
     assert len(with_guard) == 55
-    assert round(100 * with_guard["net_stop"].sum(), 4) == 3.1896
+    assert round(100 * with_guard["net_stop"].sum(), 4) == 3.1828
 
 
 def test_mixed_snapshots_and_mixed_tapes_fail_closed():

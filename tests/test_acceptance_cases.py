@@ -67,9 +67,11 @@ def test_entry_bar_and_high_low_stops_on_the_evidence_trades():
     assert (entry_time, exit_time, reason) == ("10:28", "10:28", "stop")
     entry_time, exit_time, _, reason = _exit(bars, "2026-11-24", "10:44", -1, "stop")
     assert (entry_time, exit_time, reason) == ("10:45", "10:45", "stop")
-    # High/low already through the stop; the old book recorded these as time exits.
+    # 10:55 through 11:09 are the 15 held bars. 11:10 is already flat.
     _, exit_time, _, reason = _exit(bars, "2026-11-11", "10:54", 1, "stop")
-    assert (exit_time, reason) == ("11:10", "stop")
+    assert (exit_time, reason) == ("11:09", "time")
+    entry = bars.index[(bars["date"] == "2026-11-11") & (bars["time"] == "10:55")][0]
+    assert walk_exit(bars, entry, 1, "2026-11-11", "stop", hold=16)[::2] == (entry + 15, "stop")
     _, exit_time, _, reason = _exit(bars, "2026-11-12", "11:07", 1, "stop")
     assert (exit_time, reason) == ("11:17", "stop")
     # 11-24 close did not cross the stop; both fills are still reported.

@@ -28,8 +28,8 @@ def test_corrected_sample_is_a_different_book_from_the_locked_baseline():
     """The corrected path is recorded so it cannot be quietly retuned. It is not the +0.03% baseline."""
     trades = run(load_bars())
     assert len(trades) == 55
-    assert round(100 * trades["net_stop"].sum(), 4) == 3.1896
-    assert round(100 * trades["net_close"].sum(), 4) == 3.3243
+    assert round(100 * trades["net_stop"].sum(), 4) == 3.1828
+    assert round(100 * trades["net_close"].sum(), 4) == 3.1217
     assert trades["net_close"].min() < -0.0056
 
 

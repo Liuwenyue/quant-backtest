@@ -27,7 +27,7 @@ from engine.constants import (
     VOL_SMA_WINDOW,
     VOLUME_MULTIPLE,
 )
-from engine.costs import net_of_commission
+from engine.costs import net_of_commission, validate_commission
 from engine.fills import walk_exit
 from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION, RuleParams, resolve_rules
 from engine.session import session_ends
@@ -168,6 +168,7 @@ def run(
     rules. The default cap is the causal expanding median.
     """
     assert_snapshot_identity(df)
+    validate_commission(cost_per_side)
     chosen = resolve_rules(
         rules,
         stop=stop,
@@ -214,7 +215,9 @@ def run(
         stop_exit = walk_exit(frame, entry_idx, side, day, "stop", chosen.stop, chosen.target, chosen.hold)
         close_exit = walk_exit(frame, entry_idx, side, day, "close", chosen.stop, chosen.target, chosen.hold)
         if stop_exit is None or close_exit is None:
-            i += 1
+            # The position is still open at the cut. Do not reuse its bars.
+            while i < last and str(frame.iloc[i]["date"]) == day:
+                i += 1
             continue
         exit_idx, stop_px, stop_reason = stop_exit
         close_idx, close_px, close_reason = close_exit

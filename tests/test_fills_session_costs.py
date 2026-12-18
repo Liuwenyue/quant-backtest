@@ -92,3 +92,34 @@ def test_commission_grid_does_not_change_the_trade_list_and_borrow_is_off():
     gap = base["net_stop"].sum() - wider["net_stop"].sum()
     assert gap == pytest.approx(len(base) * 2 * (0.0010 - 0.0003))
     assert "2026-11-17" not in SESSION_BLACKOUT
+
+
+def test_hold_counts_entry_and_does_not_liquidate_at_a_data_cut():
+    quiet = {"exec_open": 100, "exec_high": 100.2, "exec_low": 99.8, "exec_close": 100.1}
+    bars = _frame([quiet] * 15 + [dict(quiet, exec_low=98)])
+    for mode in ("stop", "close"):
+        assert walk_exit(bars, 0, 1, "2026-01-02", mode, hold=1) == (0, 100.1, "time")
+        assert walk_exit(bars, 0, 1, "2026-01-02", mode) == (14, 100.1, "time")
+        assert walk_exit(bars.iloc[:14], 0, 1, "2026-01-02", mode) is None
+    sample = load_bars()
+    book = run(sample)
+    assert (book.exit_idx - book.entry_idx < 15).all()
+    trade = book[book.reason_stop == "time"].iloc[0]
+    prefix = run(sample.iloc[:trade.exit_idx])
+    assert len(prefix) == trade.name
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_target_already_marketable_at_open_precedes_an_intrabar_stop(side):
+    quiet = {"exec_open": 100, "exec_high": 100, "exec_low": 100, "exec_close": 100}
+    reversal = dict(quiet, exec_open=100 + 2 * side, exec_high=103, exec_low=97)
+    for mode in ("stop", "close"):
+        assert walk_exit(_frame([quiet, reversal]), 0, side, "2026-01-02", mode) == (1, 100 + side, "target")
+
+
+@pytest.mark.parametrize("bad_rate", [-0.001, float("nan"), float("inf"), True])
+def test_invalid_commission_rejected_even_without_trades(bad_rate):
+    with pytest.raises(ValueError, match="commission"):
+        run(load_bars().head(1), cost_per_side=bad_rate)
+    with pytest.raises(ValueError, match="commission"):
+        commission_grid([], rates=(bad_rate,))

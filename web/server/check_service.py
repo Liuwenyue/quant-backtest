@@ -35,7 +35,7 @@ def main() -> None:
     if diagnostic["official"] is not False or diagnostic["trade_count"] != 55:
         fail("diagnostic flags")
     grid = {row["cost_pct"]: row for row in diagnostic["fee_grid_stop"]}
-    expected = {0.03: 3.19, 0.05: 0.99, 0.10: -4.51}
+    expected = {0.03: 3.18, 0.05: 0.98, 0.10: -4.52}
     for cost, net in expected.items():
         row = grid[cost]
         if row["net_pct_2dp"] != net or row["trades"] != 55:
@@ -43,12 +43,12 @@ def main() -> None:
         if row["engine_grid_pct"] != row["net_pct"]:
             fail(f"commission_grid diverged {row}")
     wins = [diagnostic["fills"]["stop"]["by_cost"][key]["wins"] for key in ("0.0003", "0.0005", "0.0010")]
-    if wins != [29, 27, 24]:
+    if wins != [27, 24, 22]:
         fail(f"fee win counts changed unexpectedly {wins}")
     close = diagnostic["fills"]["close"]["by_cost"]["0.0003"]
-    if close["net_pct"] != 3.3243 or close["trades"] != 55:
+    if close["net_pct"] != 3.1217 or close["trades"] != 55:
         fail(f"close fill {close}")
-    if diagnostic["exit_price_differs"] != 38:
+    if diagnostic["exit_price_differs"] != 35:
         fail(f"exit differs {diagnostic['exit_price_differs']}")
 
     caps = workspace["caps"]
@@ -94,7 +94,7 @@ def main() -> None:
     cold = service.run_payload("none", False)
     if cold["official"] or cold["enforce_warmup"] or cold["trade_count"] != 55:
         fail(f"warmup off {cold['trade_count']} {cold['enforce_warmup']}")
-    if cold["fee_grid_stop"][0]["net_pct_2dp"] != 3.19:
+    if cold["fee_grid_stop"][0]["net_pct_2dp"] != 3.18:
         fail("warmup off moved the locked diagnostic sum")
 
     nvda_v1 = service.archive_detail("nvda-v1")
@@ -188,7 +188,7 @@ def main() -> None:
     corrected_pair = modes_of(diagnostic["cap_rerun"])
     if corrected_pair["expanding"]["official"] is not False or corrected_pair["expanding"]["trades"] != 55:
         fail(f"corrected expanding {corrected_pair['expanding']}")
-    if corrected_pair["expanding"]["net_pct_2dp"] != 3.19:
+    if corrected_pair["expanding"]["net_pct_2dp"] != 3.18:
         fail(f"corrected expanding net {corrected_pair['expanding']}")
     same_corrected = corrected_pair["same_session"]
     if same_corrected["official"] is not False or same_corrected["role"] != "diagnostic":
