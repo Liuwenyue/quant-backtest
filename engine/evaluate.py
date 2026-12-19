@@ -1,7 +1,4 @@
-"""One pass over the frozen rules. Regime labels are not entry filters.
-
-The second half of the calendar is reported once. Rules are not refit on it.
-"""
+"""Chronological diagnostics and purged walk-forward evaluation of frozen rules."""
 
 from __future__ import annotations
 
@@ -9,6 +6,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from engine.backtest import run
 from engine.constants import (
     ATR_WINDOW,
     HOLD_BARS,
@@ -19,6 +17,7 @@ from engine.constants import (
     VOL_SMA_WINDOW,
 )
 from engine.params import CAP_EXPANDING, RuleParams
+from engine.snapshot import assert_snapshot_identity
 
 
 LOOKBACK_BARS = max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW)
@@ -201,4 +200,65 @@ def describe_performance(df: pd.DataFrame, trades: pd.DataFrame, net_col: str = 
         "overall": trade_uncertainty(overall_net),
         "by_regime": pd.DataFrame(regime_rows),
         "by_side": pd.DataFrame(side_rows),
+    }
+
+
+def _score_sessions(bars: pd.DataFrame, trades: pd.DataFrame, dates: list[str]) -> dict:
+    if not dates:
+        raise ValueError("embargo leaves no sessions to score")
+    scored = bars.loc[bars["date"].isin(dates)]
+    if not trades.empty:
+        trades = trades.loc[trades["date"].isin(dates)]
+    return {"dates": dates, **describe_performance(scored, trades)}
+
+
+def _evaluate_fold(window: pd.DataFrame, record: EvaluationProtocol) -> dict:
+    # Keep embargo bars in the replay so the indicators warm up normally.
+    trades = run(window, rules=record.rules)
+    split = chronological_split(window, trades)
+    cut = int(window["date"].searchsorted(split["test_dates"][0]))
+    width = record.embargo_bars
+    excluded = window["date"].iloc[max(0, cut - width):cut + width].unique().tolist()
+    train, test = purge_trades(trades, cut, record)
+    train_days = [d for d in split["train_dates"] if d not in excluded]
+    test_days = [d for d in split["test_dates"] if d not in excluded]
+    return {
+        "role": record.role,
+        "embargo_bars": width,
+        "excluded_dates": excluded,
+        "train": _score_sessions(window, train, train_days),
+        "test": _score_sessions(window, test, test_days),
+    }
+
+
+def walk_forward(bars: pd.DataFrame, record: EvaluationProtocol | None = None) -> dict:
+    """Replay complete windows in order, stopping at the first train/test reversal."""
+    record = _require_protocol(record)
+    assert_snapshot_identity(bars)
+    if "interval" in bars and not bars["interval"].eq("1m").all():
+        raise ValueError("frozen-rules-v1 requires 1m bars")
+    days = bars["date"]
+    if not days.is_monotonic_increasing:
+        raise ValueError("expected chronological session dates")
+    # Slice by position. A date-filtered input can retain its original index.
+    ends = days.groupby(days, sort=False).size().cumsum().tolist()
+    offsets = [0, *ends]
+    size = record.train_sessions + record.test_sessions
+    folds = []
+    status = "insufficient_sessions"
+    for start in range(0, len(ends) - size + 1, record.step_sessions):
+        window = bars.iloc[offsets[start]:offsets[start + size]]
+        fold = _evaluate_fold(window, record)
+        folds.append(fold)
+        if fold["train"]["trade_net_sum"] > 0 and fold["test"]["trade_net_sum"] < 0:
+            status = "stop"
+            break
+        status = "complete"
+    return {
+        "protocol_id": record.protocol_id,
+        "role": record.role,
+        "confirmation": record.confirmation,
+        "sessions": len(ends),
+        "status": status,
+        "folds": folds,
     }
