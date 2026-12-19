@@ -30,11 +30,17 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
     missing = [column for column in SNAPSHOT_COLUMNS if column not in df.columns]
     if missing:
         raise ValueError(f"refusing run without snapshot identity; missing {missing}")
+    if df.empty:
+        raise ValueError("refusing run on empty snapshot")
 
-    def require_single_value(column: str) -> None:
+    def require_single_value(column: str) -> str:
         if df[column].isna().any() or df[column].nunique(dropna=False) != 1:
             values = sorted({str(value) for value in df[column].tolist()})
             raise ValueError(f"refusing mixed snapshots on {column}: {values}")
+        value = str(df[column].iloc[0]).strip()
+        if not value:
+            raise ValueError(f"refusing blank snapshot {column}")
+        return value
 
     for column in SNAPSHOT_COLUMNS:
         require_single_value(column)

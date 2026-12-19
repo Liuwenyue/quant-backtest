@@ -169,3 +169,23 @@ def test_new_iex_sample_drops_stored_derived_columns_reports_new_sample_and_bloc
             "threshold": THRESH_FLOOR,
             "cap_multiple": CAP_MULTIPLE,
         }
+
+
+def test_snapshot_identity_rejects_empty_and_blank_fields():
+    bars = load_bars().head(2).copy()
+    with pytest.raises(ValueError, match="empty snapshot"):
+        assert_snapshot_identity(bars.iloc[0:0])
+
+    for column in ("snapshot_sha256", "snapshot_timestamp"):
+        blank = bars.copy()
+        blank[column] = "   "
+        with pytest.raises(ValueError, match=f"blank snapshot {column}"):
+            assert_snapshot_identity(blank)
+
+    eastmoney_blank = bars.copy()
+    eastmoney_blank["snapshot_source"] = "eastmoney"
+    eastmoney_blank["feed"] = "eastmoney"
+    eastmoney_blank["symbol"] = "NVDA"
+    eastmoney_blank["interval"] = " "
+    with pytest.raises(ValueError, match="blank snapshot interval"):
+        assert_snapshot_identity(eastmoney_blank)
