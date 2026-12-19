@@ -499,6 +499,110 @@ def test_paper_client_and_reconciliation_input_validation(tmp_path: Path):
     bad_side = PaperSignal(**{**sig.__dict__, "order_side": "sell"})
     with pytest.raises(ValueError, match="inconsistent signal side"):
         session.submit_signal(bad_side, qty=1)
+    with pytest.raises(ValueError, match="inconsistent signal side"):
+        session.reconcile_order(bad_side, "ord-2")
     blank_sha = PaperSignal(**{**sig.__dict__, "dataset_sha256": "   "})
     with pytest.raises(ValueError, match="dataset_sha256"):
         session.submit_signal(blank_sha, qty=1)
+
+    with pytest.raises(ValueError, match="symbol"):
+        build_reconciliation_row(sig, {"id": "ord-3", "symbol": "AAPL", "side": "buy", "filled_avg_price": "101.0", "filled_qty": "1"})
+    with pytest.raises(ValueError, match="side"):
+        build_reconciliation_row(sig, {"id": "ord-3", "symbol": "NVDA", "side": "sell", "filled_avg_price": "101.0", "filled_qty": "1"})
+    with pytest.raises(ValueError, match="filled_avg_price"):
+        build_reconciliation_row(sig, {"id": "ord-3", "symbol": "NVDA", "side": "buy", "filled_avg_price": "0", "filled_qty": "1"})
+    with pytest.raises(ValueError, match="filled_qty"):
+        build_reconciliation_row(sig, {"id": "ord-3", "symbol": "NVDA", "side": "buy", "filled_avg_price": "101.0", "filled_qty": "-1"})
+    with pytest.raises(ValueError, match="limit_price"):
+        client.submit_order(symbol="NVDA", side="buy", qty=1, order_type="limit", limit_price="101.5")
+    with pytest.raises(ValueError, match="client_order_id"):
+        session.submit_signal(sig, qty=1, client_order_id="bad id with space")
+
+
+def test_paper_client_guards_bad_json_transport_errors_and_pagination_loops(tmp_path: Path):
+    env = {KEY_ENV_VAR: FAKE_KEY, SECRET_ENV_VAR: FAKE_SECRET}
+
+    class _FakeResponse:
+        def __init__(self, status_code: int, text: str, json_payload=None):
+            self.status_code = status_code
+            self.text = text
+            self.content = text.encode("utf-8")
+            self._json = json_payload
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("not json")
+            return self._json
+
+    class _FakeSession:
+        def __init__(self, handler):
+            self._handler = handler
+
+        def request(self, *args, **kwargs):
+            return self._handler(*args, **kwargs)
+
+    # Invalid JSON 200 response still redacts secrets.
+    bad_json_client = AlpacaPaperClient(
+        env=env,
+        session=_FakeSession(lambda *a, **k: _FakeResponse(200, f"<html>{FAKE_KEY} {FAKE_SECRET}</html>")),
+    )
+    with pytest.raises(RuntimeError, match="invalid JSON") as exc_json:
+        bad_json_client.list_positions()
+    assert FAKE_KEY not in str(exc_json.value)
+    assert FAKE_SECRET not in str(exc_json.value)
+    assert "[REDACTED]" in str(exc_json.value)
+
+    # Transport RequestException also redacts secrets.
+    def _raise_transport(*args, **kwargs):
+        raise requests.ConnectionError(f"failed with {FAKE_SECRET}")
+
+    transport_client = AlpacaPaperClient(env=env, session=_FakeSession(_raise_transport))
+    with pytest.raises(RuntimeError, match="HTTP request failed") as exc_net:
+        transport_client.list_positions()
+    assert FAKE_SECRET not in str(exc_net.value)
+    assert "[REDACTED]" in str(exc_net.value)
+
+    # Repeated next_page_token raises instead of looping forever.
+    loop_payload = {
+        "bars": {"NVDA": [{"t": "2026-11-02T14:30:00Z", "o": 100.0, "h": 100.5, "l": 99.8, "c": 100.2, "v": 1500}]},
+        "next_page_token": "stuck-token",
+    }
+    loop_client = AlpacaPaperClient(
+        env=env,
+        session=_FakeSession(lambda *a, **k: _FakeResponse(200, json.dumps(loop_payload), loop_payload)),
+    )
+    with pytest.raises(RuntimeError, match="repeated next_page_token"):
+        loop_client.fetch_iex_bars("NVDA", "2026-11-02", "2026-11-02")
+
+    # Missing required IEX bar columns raises ValueError.
+    missing_payload = {
+        "bars": {"NVDA": [{"t": "2026-11-02T14:30:00Z", "o": 100.0, "c": 100.2}]},
+        "next_page_token": None,
+    }
+    missing_client = AlpacaPaperClient(
+        env=env,
+        session=_FakeSession(lambda *a, **k: _FakeResponse(200, json.dumps(missing_payload), missing_payload)),
+    )
+    with pytest.raises(ValueError, match="missing required fields"):
+        missing_client.fetch_iex_bars("NVDA", "2026-11-02", "2026-11-02")
+
+    # Valid client_order_id is forwarded and audited.
+    state = _FakePaperState()
+    server, base_url = _start_fake_paper_server(state)
+    try:
+        client = AlpacaPaperClient(
+            trading_url=base_url,
+            data_url=base_url,
+            allow_loopback_test_server=True,
+            env=env,
+        )
+        iex_bars = _synthetic_iex_day()
+        sig = causal_signals_from_bars(iex_bars, symbol="NVDA")[0]
+        session = PaperSession(client, log_dir=tmp_path / "coid_audit")
+        order = session.submit_signal(sig, qty=2, client_order_id="paper-coid-001")
+        assert order["symbol"] == "NVDA"
+        post_reqs = [req for req in state.requests if req["method"] == "POST"]
+        assert post_reqs[-1]["body"]["client_order_id"] == "paper-coid-001"
+    finally:
+        server.shutdown()
+        server.server_close()

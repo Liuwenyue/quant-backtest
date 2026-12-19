@@ -21,15 +21,9 @@ class PaperSession:
         self.client = client
         self.audit = PaperAuditStore(log_dir=log_dir, secrets=client.secret_values())
 
-    def submit_signal(
-        self,
-        signal: PaperSignal,
-        *,
-        qty: int | float,
-        order_type: str = "market",
-        time_in_force: str = "day",
-        limit_price: float | None = None,
-    ) -> dict:
+    def _validate_signal(self, signal: PaperSignal) -> None:
+        if not isinstance(signal, PaperSignal):
+            raise ValueError("paper orders require a causal PaperSignal from engine.backtest")
         if not str(signal.symbol).strip():
             raise ValueError("signal symbol must be non-empty")
         if not str(signal.dataset_sha256).strip():
@@ -47,6 +41,18 @@ class PaperSession:
             raise ValueError("paper orders must remain labeled 'not official'")
         if dict(signal.rules) != locked_rules_dict():
             raise ValueError("paper orders require locked engine rule constants")
+
+    def submit_signal(
+        self,
+        signal: PaperSignal,
+        *,
+        qty: int | float,
+        order_type: str = "market",
+        time_in_force: str = "day",
+        limit_price: float | None = None,
+        client_order_id: str | None = None,
+    ) -> dict:
+        self._validate_signal(signal)
         order = self.client.submit_order(
             symbol=signal.symbol,
             side=signal.order_side,
@@ -54,11 +60,13 @@ class PaperSession:
             order_type=order_type,
             time_in_force=time_in_force,
             limit_price=limit_price,
+            client_order_id=client_order_id,
         )
         self.audit.log_event(
             "paper_order_submitted",
             {
                 "order_id": str(order.get("id", "")),
+                "client_order_id": client_order_id,
                 "symbol": signal.symbol,
                 "side": signal.side,
                 "order_side": signal.order_side,
@@ -77,6 +85,7 @@ class PaperSession:
         return order
 
     def reconcile_order(self, signal: PaperSignal, order_id: str) -> ReconciliationRow:
+        self._validate_signal(signal)
         order = self.client.get_order(order_id)
         row = build_reconciliation_row(signal, order)
         self.audit.record_reconciliation(row)
