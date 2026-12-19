@@ -38,8 +38,9 @@ from engine.warmup import warmup_start_index
 def _bar_minutes(df: pd.DataFrame) -> int:
     if "interval" not in df:
         return 1
-    interval = df["interval"].iloc[0]
-    if interval not in ("1m", "5m", "15m") or not df["interval"].eq(interval).all():
+    intervals = df["interval"]
+    interval = intervals.iloc[0]
+    if intervals.isna().any() or interval not in ("1m", "5m", "15m") or not intervals.eq(interval).all():
         raise ValueError("15-minute momentum requires a single 1m, 5m or 15m interval")
     return int(interval[:-1])
 

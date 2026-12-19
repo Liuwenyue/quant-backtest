@@ -235,7 +235,7 @@ def walk_forward(bars: pd.DataFrame, record: EvaluationProtocol | None = None) -
     """Replay complete windows in order, stopping at the first train/test reversal."""
     record = _require_protocol(record)
     assert_snapshot_identity(bars)
-    if "interval" in bars and not bars["interval"].eq("1m").all():
+    if "interval" in bars and not bars["interval"].isin(["1m"]).all():
         raise ValueError("frozen-rules-v1 requires 1m bars")
     days = bars["date"]
     if not days.is_monotonic_increasing:

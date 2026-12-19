@@ -5,6 +5,7 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 
+from engine.backtest import run
 from engine.calendar import nyse
 from engine.evaluate import FROZEN_V1, purge_trades, walk_forward
 
@@ -57,6 +58,17 @@ def test_walk_forward_precommit_and_window_guards():
     short = walk_forward(bars.iloc[:18 * 32], FROZEN_V1)
     assert short["status"] == "insufficient_sessions"
     assert short["folds"] == []
+
+
+@pytest.mark.parametrize("position", [0, -1])
+def test_replay_and_walk_forward_reject_missing_interval_stamps(position):
+    bars, _ = _minute_bars()
+    bars["interval"] = pd.Series("1m", index=bars.index, dtype="string")
+    bars.loc[bars.index[position], "interval"] = pd.NA
+    with pytest.raises(ValueError, match="interval"):
+        run(bars)
+    with pytest.raises(ValueError, match="requires 1m"):
+        walk_forward(bars, FROZEN_V1)
 
 
 def test_walk_forward_scores_whole_sessions_and_steps_by_the_test_length():
