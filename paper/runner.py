@@ -30,6 +30,15 @@ class PaperSession:
         time_in_force: str = "day",
         limit_price: float | None = None,
     ) -> dict:
+        if not str(signal.symbol).strip():
+            raise ValueError("signal symbol must be non-empty")
+        if not str(signal.dataset_sha256).strip():
+            raise ValueError("signal dataset_sha256 must be non-empty")
+        if not str(signal.signal_timestamp).strip():
+            raise ValueError("signal_timestamp must be non-empty")
+        expected_order_side = "buy" if signal.side == "long" else "sell" if signal.side == "short" else ""
+        if not expected_order_side or signal.order_side != expected_order_side:
+            raise ValueError(f"inconsistent signal side {signal.side!r} and order_side {signal.order_side!r}")
         if signal.feed != "iex":
             raise ValueError(f"paper orders require feed='iex'; got {signal.feed!r}")
         if not signal.engine_function.startswith("engine.backtest"):
@@ -59,6 +68,7 @@ class PaperSession:
                 "intended_entry": signal.intended_entry,
                 "feed": signal.feed,
                 "dataset_sha256": signal.dataset_sha256,
+                "signal_bar": dict(signal.signal_bar) if signal.signal_bar is not None else None,
                 "engine_function": signal.engine_function,
                 "rules": dict(signal.rules),
                 "role": ROLE_NOT_OFFICIAL,
@@ -102,6 +112,19 @@ class PaperSession:
         )
         return positions
 
+    def list_orders(self, *, status: str = "open", limit: int = 100) -> list[dict]:
+        orders = self.client.list_orders(status=status, limit=limit)
+        self.audit.log_event(
+            "paper_orders_listed",
+            {
+                "status_filter": status,
+                "order_count": len(orders),
+                "order_ids": [str(order.get("id", "")) for order in orders],
+                "role": ROLE_NOT_OFFICIAL,
+            },
+        )
+        return orders
+
     def cancel_order(self, order_id: str) -> dict:
         result = self.client.cancel_order(order_id)
         self.audit.log_event(
@@ -113,3 +136,14 @@ class PaperSession:
             },
         )
         return result
+
+    def cancel_all_orders(self) -> list[dict]:
+        results = self.client.cancel_all_orders()
+        self.audit.log_event(
+            "paper_all_orders_canceled",
+            {
+                "canceled_count": len(results),
+                "role": ROLE_NOT_OFFICIAL,
+            },
+        )
+        return results

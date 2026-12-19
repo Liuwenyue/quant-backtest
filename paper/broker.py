@@ -8,8 +8,10 @@ import math
 import os
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -117,6 +119,13 @@ class AlpacaPaperClient:
             allow_loopback_test_server=allow_loopback_test_server,
         )
         self._key, self._secret = load_env_credentials(env)
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or float(timeout) <= 0
+        ):
+            raise ValueError("timeout must be a positive finite number")
         self.timeout = float(timeout)
         self._session = session if session is not None else requests.Session()
 
@@ -197,6 +206,8 @@ class AlpacaPaperClient:
             ):
                 raise ValueError("limit_price must be positive for limit orders")
             payload["limit_price"] = str(float(limit_price))
+        elif limit_price is not None:
+            raise ValueError("limit_price is only valid for limit orders")
         if client_order_id:
             payload["client_order_id"] = str(client_order_id)
         data = self._request("POST", self.trading_url, "/v2/orders", json_body=payload)
@@ -219,6 +230,21 @@ class AlpacaPaperClient:
             raise RuntimeError("unexpected response payload from GET /v2/positions")
         return data
 
+    def list_orders(self, *, status: str = "open", limit: int = 100) -> list[dict]:
+        if status not in ("open", "closed", "all"):
+            raise ValueError("status must be 'open', 'closed', or 'all'")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+        data = self._request(
+            "GET",
+            self.trading_url,
+            "/v2/orders",
+            params={"status": status, "limit": limit},
+        )
+        if not isinstance(data, list):
+            raise RuntimeError("unexpected response payload from GET /v2/orders")
+        return data
+
     def cancel_order(self, order_id: str) -> dict:
         cleaned = str(order_id).strip()
         if not cleaned or not _ORDER_ID_RE.fullmatch(cleaned):
@@ -228,6 +254,14 @@ class AlpacaPaperClient:
             return data
         return {"id": cleaned, "status": "canceled"}
 
+    def cancel_all_orders(self) -> list[dict]:
+        data = self._request("DELETE", self.trading_url, "/v2/orders")
+        if data is None:
+            return []
+        if not isinstance(data, list):
+            raise RuntimeError("unexpected response payload from DELETE /v2/orders")
+        return data
+
     def fetch_iex_bars(self, symbol: str, start: str, end: str) -> pd.DataFrame:
         """Fetch paginated 1-minute IEX bars and stamp snapshot identity."""
         sym = str(symbol).strip().upper()
@@ -235,6 +269,13 @@ class AlpacaPaperClient:
             raise ValueError("symbol must be non-empty")
         if not _DATE_RE.fullmatch(str(start)) or not _DATE_RE.fullmatch(str(end)):
             raise ValueError("start and end must be YYYY-MM-DD dates")
+        try:
+            start_dt = datetime.strptime(str(start), "%Y-%m-%d").date()
+            end_dt = datetime.strptime(str(end), "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("start and end must be valid calendar YYYY-MM-DD dates") from exc
+        if start_dt > end_dt:
+            raise ValueError("start date must not be after end date")
         params: dict[str, object] = {
             "symbols": sym,
             "timeframe": "1Min",
@@ -261,6 +302,19 @@ class AlpacaPaperClient:
         df["ts"] = pd.to_datetime(df["t"], utc=True)
         df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
         df = df[["ts", "open", "high", "low", "close", "volume"]].sort_values("ts").reset_index(drop=True)
+        if df["ts"].isna().any() or df["ts"].duplicated().any():
+            raise ValueError(f"IEX bars for {sym} contain missing or duplicate timestamps")
+        ohlcv = ["open", "high", "low", "close", "volume"]
+        df[ohlcv] = df[ohlcv].apply(pd.to_numeric, errors="raise")
+        valid = (
+            np.isfinite(df[ohlcv]).all(axis=1)
+            & (df["low"] > 0)
+            & (df["volume"] >= 0)
+            & df["open"].between(df["low"], df["high"])
+            & df["close"].between(df["low"], df["high"])
+        )
+        if not valid.all():
+            raise ValueError(f"invalid OHLCV in IEX bars for {sym} at {df.loc[~valid, 'ts'].iloc[0]}")
         et = df["ts"].dt.tz_convert("America/New_York")
         df["et"] = et
         df["date"] = et.dt.strftime("%Y-%m-%d")

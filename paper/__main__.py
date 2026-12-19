@@ -27,6 +27,9 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("positions", help="list open paper positions")
 
+    orders_cmd = sub.add_parser("orders", help="list paper orders")
+    orders_cmd.add_argument("--status", choices=("open", "closed", "all"), default="open")
+
     cancel_cmd = sub.add_parser("cancel", help="cancel an open paper order")
     cancel_cmd.add_argument("order_id")
 
@@ -44,6 +47,9 @@ def main(argv: list[str] | None = None) -> None:
     session = PaperSession(client, log_dir=Path(args.log_dir))
     if args.command == "positions":
         print(json.dumps(session.list_positions(), indent=2))
+        return
+    if args.command == "orders":
+        print(json.dumps(session.list_orders(status=args.status), indent=2))
         return
     if args.command == "cancel":
         print(json.dumps(session.cancel_order(args.order_id), indent=2))

@@ -138,6 +138,15 @@ def _start_fake_paper_server(state: _FakePaperState):
             if parsed.path == "/v2/positions":
                 self._send(200, state.positions)
                 return
+            if parsed.path == "/v2/orders":
+                status_filter = (query.get("status") or ["open"])[0]
+                orders = list(state.orders.values())
+                if status_filter == "open":
+                    orders = [o for o in orders if o.get("status") not in ("filled", "canceled")]
+                elif status_filter == "closed":
+                    orders = [o for o in orders if o.get("status") in ("filled", "canceled")]
+                self._send(200, orders)
+                return
             if parsed.path.startswith("/v2/orders/"):
                 order_id = parsed.path.removeprefix("/v2/orders/")
                 order = state.orders.get(order_id)
@@ -200,6 +209,14 @@ def _start_fake_paper_server(state: _FakePaperState):
                 return
             parsed = urlparse(self.path)
             state.requests.append({"method": "DELETE", "path": parsed.path})
+            if parsed.path == "/v2/orders":
+                canceled = []
+                for oid, order in state.orders.items():
+                    if order.get("status") not in ("filled", "canceled"):
+                        order["status"] = "canceled"
+                        canceled.append({"id": oid, "status": 200})
+                self._send(200, canceled)
+                return
             if parsed.path.startswith("/v2/orders/"):
                 order_id = parsed.path.removeprefix("/v2/orders/")
                 if order_id in state.orders:
@@ -310,6 +327,10 @@ def test_paper_signals_refuse_yahoo_or_mixed_tapes_and_match_causal_engine():
     assert sig.feed == "iex"
     assert sig.role == "not official"
     assert sig.engine_function == "engine.backtest.run"
+    assert sig.signal_bar is not None
+    assert sig.signal_bar["feed"] == "iex"
+    assert sig.signal_bar["snapshot_sha256"] == sig.dataset_sha256
+    assert sig.signal_bar["close"] == pytest.approx(float(iex_bars.iloc[sig.signal_idx]["close"]))
     assert sig.rules == {
         "stop": STOP,
         "target": TARGET,
@@ -327,7 +348,12 @@ def test_paper_signals_refuse_yahoo_or_mixed_tapes_and_match_causal_engine():
     assert live_sig.side == sig.side
     assert live_sig.signal_idx == sig.signal_idx
     assert live_sig.engine_function == "engine.backtest.entry_signal"
+    assert live_sig.signal_bar is not None
+    assert live_sig.signal_bar["ts"] == live_sig.signal_timestamp
     assert latest_bar_signal(at_signal, symbol="NVDA", blackout={sig.date}) is None
+    for bad_entry in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="intended_entry"):
+            latest_bar_signal(at_signal, symbol="NVDA", intended_entry=bad_entry)
 
     # If a signal bar already opened a position that has not exited yet, a subsequent bar must not double-enter.
     still_open = _synthetic_iex_day(n=30, signal_bar=24)
@@ -396,6 +422,13 @@ def test_paper_order_positions_cancel_reconciliation_and_secret_redaction(tmp_pa
         assert canceled["id"] == order["id"]
         assert canceled["status"] == "canceled"
 
+        state.orders["paper-open-1"] = {"id": "paper-open-1", "symbol": "NVDA", "status": "new"}
+        open_orders = session.list_orders(status="open")
+        assert [o["id"] for o in open_orders] == ["paper-open-1"]
+        canceled_all = session.cancel_all_orders()
+        assert len(canceled_all) == 1
+        assert state.orders["paper-open-1"]["status"] == "canceled"
+
         events_text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
         recon_text = (tmp_path / "reconciliation.jsonl").read_text(encoding="utf-8")
         recon_csv = (tmp_path / "reconciliation.csv").read_text(encoding="utf-8")
@@ -426,3 +459,46 @@ def test_paper_order_positions_cancel_reconciliation_and_secret_redaction(tmp_pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_paper_client_and_reconciliation_input_validation(tmp_path: Path):
+    env = {KEY_ENV_VAR: FAKE_KEY, SECRET_ENV_VAR: FAKE_SECRET}
+    for bad_timeout in (0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            AlpacaPaperClient(env=env, timeout=bad_timeout)
+
+    client = AlpacaPaperClient(env=env)
+    with pytest.raises(ValueError, match="limit_price is only valid"):
+        client.submit_order(symbol="NVDA", side="buy", qty=1, order_type="market", limit_price=100.0)
+    with pytest.raises(ValueError, match="valid calendar"):
+        client.fetch_iex_bars("NVDA", "2026-02-30", "2026-03-01")
+    with pytest.raises(ValueError, match="must not be after"):
+        client.fetch_iex_bars("NVDA", "2026-11-05", "2026-11-02")
+    with pytest.raises(ValueError, match="status"):
+        client.list_orders(status="pending")
+    with pytest.raises(ValueError, match="limit"):
+        client.list_orders(limit=0)
+
+    iex_bars = _synthetic_iex_day()
+    sig = causal_signals_from_bars(iex_bars, symbol="NVDA")[0]
+    from paper.reconcile import PaperAuditStore, build_reconciliation_row
+
+    with pytest.raises(ValueError, match="finite"):
+        build_reconciliation_row(sig, {"id": "ord-1", "filled_avg_price": "nan", "filled_qty": "1"})
+
+    # Empty pre-existing CSV file still gets its header row.
+    csv_path = tmp_path / "reconciliation.csv"
+    csv_path.write_text("", encoding="utf-8")
+    store = PaperAuditStore(log_dir=tmp_path)
+    row = build_reconciliation_row(sig, {"id": "ord-2", "filled_avg_price": "101.2", "filled_qty": "1", "status": "filled"})
+    store.record_reconciliation(row)
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2 and "order_id" in lines[0] and "ord-2" in lines[1]
+
+    session = PaperSession(client, log_dir=tmp_path)
+    bad_side = PaperSignal(**{**sig.__dict__, "order_side": "sell"})
+    with pytest.raises(ValueError, match="inconsistent signal side"):
+        session.submit_signal(bad_side, qty=1)
+    blank_sha = PaperSignal(**{**sig.__dict__, "dataset_sha256": "   "})
+    with pytest.raises(ValueError, match="dataset_sha256"):
+        session.submit_signal(blank_sha, qty=1)

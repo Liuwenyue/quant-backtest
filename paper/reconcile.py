@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -32,7 +34,12 @@ def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
 def _optional_float(value) -> float | None:
     if value is None or value == "":
         return None
-    return float(value)
+    if isinstance(value, bool):
+        raise ValueError("expected numeric value, got bool")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"expected finite numeric value, got {value!r}")
+    return number
 
 
 @dataclass(frozen=True)
@@ -95,15 +102,17 @@ class PaperAuditStore:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._secrets = tuple(str(value) for value in secrets if value)
+        self._lock = threading.Lock()
         self.events_path = self.log_dir / "events.jsonl"
         self.reconciliation_path = self.log_dir / "reconciliation.jsonl"
         self.reconciliation_csv_path = self.log_dir / "reconciliation.csv"
 
     def _append_jsonl(self, path: Path, payload: Mapping[str, object]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
         safe = redact_secrets(raw, self._secrets)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(safe + "\n")
+        with self._lock:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(safe + "\n")
 
     def log_event(self, event: str, payload: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
@@ -119,14 +128,16 @@ class PaperAuditStore:
         record = asdict(row)
         self._append_jsonl(self.reconciliation_path, record)
         flat = {
-            key: (json.dumps(val, sort_keys=True) if isinstance(val, dict) else val)
+            key: (json.dumps(val, sort_keys=True, allow_nan=False) if isinstance(val, dict) else val)
             for key, val in record.items()
         }
-        csv_row = pd.DataFrame([flat]).to_csv(
-            index=False,
-            header=not self.reconciliation_csv_path.exists(),
-        )
-        safe_csv = redact_secrets(csv_row, self._secrets)
-        with self.reconciliation_csv_path.open("a", encoding="utf-8") as handle:
-            handle.write(safe_csv)
+        with self._lock:
+            needs_header = (
+                not self.reconciliation_csv_path.exists()
+                or self.reconciliation_csv_path.stat().st_size == 0
+            )
+            csv_row = pd.DataFrame([flat]).to_csv(index=False, header=needs_header)
+            safe_csv = redact_secrets(csv_row, self._secrets)
+            with self.reconciliation_csv_path.open("a", encoding="utf-8") as handle:
+                handle.write(safe_csv)
         return record
