@@ -252,6 +252,7 @@ summary { cursor: pointer; font-weight: 600; }
 
 @media (max-width: 560px) {
   .rule-grid { grid-template-columns: 1fr; }
+  .toolbar { flex-direction: column; align-items: stretch; }
   .trade-cards { display: grid; gap: 10px; }
   .trade-dl { grid-template-columns: 1fr; }
   .trade-table-desktop { margin-top: 12px; }

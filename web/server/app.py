@@ -56,6 +56,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self._cors()
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -67,7 +68,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body, "application/json; charset=utf-8")
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("invalid Content-Length")
         if length > 20_000:
             raise ValueError("body too large")
         raw = self.rfile.read(length) if length else b"{}"

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
 import sys
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import app
 import service
 from engine.constants import CAP_MULTIPLE, HOLD_BARS, STOP, TARGET, THRESH_FLOOR
 from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
@@ -15,6 +19,120 @@ from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
 
 def fail(message: str) -> None:
     raise SystemExit(message)
+
+
+def _http_request(port: int, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=req_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, dict(response.getheaders()), raw
+    finally:
+        conn.close()
+
+
+def check_http() -> None:
+    class QuietHandler(app.Handler):
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, raw = _http_request(port, "GET", "/api/health")
+        if status != 200 or json.loads(raw) != {"ok": True, "yahoo": False, "orders": False}:
+            fail(f"health {status} {raw}")
+        if headers.get("X-Content-Type-Options") != "nosniff":
+            fail(f"missing nosniff header {headers}")
+
+        status, _, raw = _http_request(port, "GET", "/api/archive/aaoi-v2")
+        aaoi = json.loads(raw)
+        if status != 200 or aaoi["unreproducible"] is not True or aaoi["bars"] is not None:
+            fail(f"http aaoi {status}")
+
+        status, _, raw = _http_request(
+            port,
+            "POST",
+            "/api/run",
+            json.dumps({"book": "legacy", "blackout": "none"}).encode("utf-8"),
+        )
+        official = json.loads(raw)
+        if status != 200 or official["official"] is not True or official["summary"]["trades"] != 56:
+            fail(f"http official run {status} {official.get('summary')}")
+
+        for label, payload in (
+            ("two params", json.dumps({"stop": STOP * 2, "target": TARGET * 2}).encode("utf-8")),
+            ("breaker", json.dumps({"breaker": True}).encode("utf-8")),
+            ("borrow", json.dumps({"borrow_annual": 0.01}).encode("utf-8")),
+            ("invalid json", b"{bad json"),
+            ("non-object json", b"[1, 2, 3]"),
+        ):
+            status, _, _ = _http_request(port, "POST", "/api/run", payload)
+            if status != 400:
+                fail(f"http {label} expected 400 got {status}")
+
+        status, headers, raw = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "official", "blackout": "handover", "format": "json"}).encode("utf-8"),
+        )
+        exported = json.loads(raw)
+        disposition = headers.get("Content-Disposition", "")
+        if status != 200 or "OFFICIAL-legacy-handover-report.json" not in disposition:
+            fail(f"http official json export {status} {disposition}")
+        if exported["official"] is not True or exported["trade_count"] != 38 or exported["summary"]["published_sum_pct"] != 0.369:
+            fail(f"http official json body {exported.get('summary')}")
+
+        status, headers, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "blackout": "none", "format": "summary_csv"}).encode("utf-8"),
+        )
+        disposition = headers.get("Content-Disposition", "")
+        if status != 200 or "NOT-OFFICIAL-corrected-expanding-none-summary.csv" not in disposition:
+            fail(f"http corrected summary export {status} {disposition}")
+
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "daily_loss_limit": 0.02, "format": "json"}).encode("utf-8"),
+        )
+        if status != 400:
+            fail(f"http rejected export key expected 400 got {status}")
+
+        status, headers, _ = _http_request(
+            port,
+            "OPTIONS",
+            "/api/run",
+            headers={"Origin": "http://127.0.0.1:5173"},
+        )
+        if status != 204 or headers.get("Access-Control-Allow-Origin") != "http://127.0.0.1:5173":
+            fail(f"http allowed origin cors {status} {headers}")
+
+        status, headers, _ = _http_request(
+            port,
+            "OPTIONS",
+            "/api/run",
+            headers={"Origin": "https://evil.example"},
+        )
+        if status != 204 or "Access-Control-Allow-Origin" in headers:
+            fail(f"http disallowed origin cors {status} {headers}")
+
+        status, _, _ = _http_request(port, "GET", "/api/does-not-exist")
+        if status != 404:
+            fail(f"http unknown api expected 404 got {status}")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def main() -> None:
@@ -328,6 +446,7 @@ def main() -> None:
             continue
         fail(f"rejected export key accepted {bad_export}")
 
+    check_http()
     print("adapter check ok")
     print(
         f"official {none['summary']['trades']} @ {none['summary']['net_pct_2dp']} "

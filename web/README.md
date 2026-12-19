@@ -38,6 +38,10 @@ Open http://127.0.0.1:8787 .
 
 `npm run check` runs the same adapter smoke check. The official account stays 56 trades at +0.03% and 38 trades at +0.37%. With the warmup guard on, the corrected fee grid stays +3.18% / +0.98% / −4.52% at 55 trades.
 
+Reproducible exports from `/api/export` support trades CSV (`format: "csv"`), a full JSON report (`format: "json"`, carrying config, snapshot identity, summary, and trades), and a one-row summary CSV (`format: "summary_csv"`). Official downloads use the `OFFICIAL-` prefix only for the locked close-stop books; all corrected, expanding, or single-parameter reruns use `NOT-OFFICIAL-`. The workbench also keeps two comparison slots (frozen official book vs. at most one educational rerun) and stacks trades into cards on narrow viewports (`<= 560px`).
+
+`web/package-lock.json` is verified aligned with `web/package.json` (git SHA `c1f85b6`, verified with `npm ci --dry-run` and `npm run build`).
+
 The form starts at the engine's locked constants (`STOP`, `TARGET`, `HOLD_BARS`, `THRESH_FLOOR`, `CAP_MULTIPLE`). An educational rerun may change one of stop, target, hold, threshold, or cap mode. The page does not sweep them. `cap_mode` is `same_session` (official full-session median on the close-stop replay) or `expanding` (causal median, not an official benchmark). Both modes are rerun on the same `NVDA_v3_clean_bars.csv` bars. The corrected engine, including a same-session cap on that engine, is not the official book. The circuit breaker is not passed. Cap variants from `engine.diagnostics` and the AAOI K-line replay stay labeled as not official. Buy-and-hold is `engine.evaluate.buy_and_hold` (first open to last close).
 
 ### What the page calls
@@ -108,6 +112,10 @@ python3 server/app.py
 打开 http://127.0.0.1:8787 。
 
 `npm run check` 会跑适配器烟测。正式账户仍是 56 笔 +0.03% 和 38 笔 +0.37%。修正引擎在预热保护打开、规则保持锁定默认值时仍是 55 笔，+3.18% / +0.98% / −4.52%。适配器会安装 `exchange_calendars==4.13.1`，因为 `engine.calendar` 拒绝其他版本。不导入 vectorbt。
+
+`/api/export` 的可复现导出支持交易明细 CSV（`format: "csv"`）、完整 JSON 报告（`format: "json"`，含配置、快照身份、摘要和交易明细）以及单行摘要 CSV（`format: "summary_csv"`）。只有锁定的收盘价止损正式账本使用 `OFFICIAL-` 文件名前缀，其余修正引擎、扩张封顶和单参数重跑均使用 `NOT-OFFICIAL-`。工作台还提供固定双槽位对照（锁定正式账本 vs 最多一次教学重跑），并在窄屏（`<= 560px`）将交易记录堆叠为卡片展示。
+
+`web/package-lock.json` 已核对与 `web/package.json` 对齐（对应提交 `c1f85b6`，并通过 `npm ci --dry-run` 与 `npm run build` 验证）。
 
 表单的初始值就是引擎锁定常量（`STOP`、`TARGET`、`HOLD_BARS`、`THRESH_FLOOR`、`CAP_MULTIPLE`）。教学重跑一次只能改止损、止盈、持有根数、阈值、封顶方式中的一个，页面不会扫描。`cap_mode` 为 `same_session`（收盘价止损回放上的正式全日中位数）或 `expanding`（因果中位数，不是正式基准）。两种封顶都在同一份 `NVDA_v3_clean_bars.csv` 上重跑。修正引擎即使使用全日封顶，也不是正式账户。不传入熔断器。`engine.diagnostics` 的封顶对照和 AAOI K 线重放仍然标明不是正式基准。买入持有是 `engine.evaluate.buy_and_hold`（第一根开盘到最后一根收盘）。
 
