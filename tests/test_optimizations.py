@@ -132,12 +132,24 @@ def test_vectorized_signal_matches_the_row_predicate():
     frame = add_features(bars)
     ends = session_ends(frame["date"], frame["time"])
     got = signal_array(frame, ends)
+    from engine.backtest import _signal_codes
+
+    fast_codes = _signal_codes(frame, ends)
+    assert (fast_codes == got).all()
     positions = set(range(0, len(frame), 17)).union(range(40))
     spike = frame.index[(frame["date"] == "2026-11-10") & (frame["time"] == "13:00")][0]
     positions.update(range(int(spike) - 2, int(spike) + 3))
     for i in sorted(positions):
         row = frame.iloc[i]
         assert got[i] == entry_signal(row, ends[str(row["date"])], position=i)
+
+    # Partial session-end maps must still default missing dates to 00:00.
+    partial_ends = {"2026-11-02": "15:30"}
+    partial_arr = signal_array(frame, partial_ends)
+    partial_codes = _signal_codes(frame, partial_ends)
+    assert (partial_arr == partial_codes).all()
+    non_first_day = frame["date"].astype(str).to_numpy() != "2026-11-02"
+    assert (partial_arr[non_first_day] == 0).all()
 
 
 def test_truncated_indicators_match_on_a_short_frame_and_on_the_sample():

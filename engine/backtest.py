@@ -23,12 +23,13 @@ from engine.constants import (
     COST_PER_SIDE,
     MAX_COMPLETED_TRADES_PER_DAY,
     MOM_WINDOW,
+    SIGNAL_START,
     THRESH_FLOOR,
     VOL_SMA_WINDOW,
     VOLUME_MULTIPLE,
 )
 from engine.costs import net_of_commission, validate_commission
-from engine.fills import walk_exit
+from engine.fills import walk_exit, walk_exit_arrays
 from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION, RuleParams, resolve_rules
 from engine.session import session_ends
 from engine.snapshot import assert_snapshot_identity
@@ -65,10 +66,15 @@ def add_features(
     minutes = _bar_minutes(out)
     lookback = MOM_WINDOW // minutes
     # Gaps would turn a fixed horizon into an arbitrary holding period.
-    times = out["time"]
-    clock = times.str[:2].astype(int) * 60 + times.str[3:].astype(int)
-    same_day = out.date.eq(out.date.shift())
-    if not out.date.is_monotonic_increasing or (same_day & clock.diff().ne(minutes)).any():
+    time_vals = out["time"].to_numpy()
+    clock = np.fromiter(
+        (int(val[:2]) * 60 + int(val[3:]) for val in time_vals),
+        dtype=np.int32,
+        count=len(time_vals),
+    )
+    date_vals = out["date"].to_numpy()
+    same_day = date_vals[1:] == date_vals[:-1] if len(date_vals) > 1 else np.empty(0, dtype=bool)
+    if not out["date"].is_monotonic_increasing or (same_day & (np.diff(clock) != minutes)).any():
         raise ValueError("expected ordered, contiguous intraday bars")
     if cap_mode == CAP_SAME_SESSION:
         out["vol_signal"] = out["vol_lookahead"]
@@ -82,15 +88,18 @@ def add_features(
     out["typ"] = (high + low + close) / 3.0
     out["pv"] = out["typ"] * out["vol_signal"]
     out["vwap"] = out.groupby("date")["pv"].cumsum() / out.groupby("date")["vol_signal"].cumsum()
-    prev = close.shift(1)
-    tr = pd.concat(
-        [
-            (high - low).abs(),
-            (high - prev).abs(),
-            (low - prev).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
+    high_arr = high.to_numpy(dtype=float)
+    low_arr = low.to_numpy(dtype=float)
+    close_arr = close.to_numpy(dtype=float)
+    prev_arr = np.empty_like(close_arr)
+    if len(close_arr):
+        prev_arr[0] = np.nan
+        prev_arr[1:] = close_arr[:-1]
+    tr_arr = np.fmax(
+        np.abs(high_arr - low_arr),
+        np.fmax(np.abs(high_arr - prev_arr), np.abs(low_arr - prev_arr)),
+    )
+    tr = pd.Series(tr_arr, index=out.index)
     atr_min = 1 if partial_warmup else ATR_WINDOW
     vol_min = 1 if partial_warmup else VOL_SMA_WINDOW
     out["atr"] = tr.rolling(ATR_WINDOW, min_periods=atr_min).mean()
@@ -133,6 +142,39 @@ def entry_signal(row, session_end: str, *, position: int, enforce_warmup: bool =
     return bar_signal(row, session_end)
 
 
+def _signal_codes(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: bool = True) -> np.ndarray:
+    """Vectorized equivalent of ``entry_signal`` matching every bar bit-for-bit."""
+    n_bars = len(frame)
+    out = np.zeros(n_bars, dtype=np.int8)
+    if n_bars == 0:
+        return out
+    dates = frame["date"].astype(str)
+    times = frame["time"].astype(str).to_numpy()
+    unique_ends = set(ends.values())
+    if len(unique_ends) == 1 and set(dates.unique()).issubset(ends):
+        window_end = next(iter(unique_ends))
+    else:
+        window_end = dates.map(ends).fillna("00:00").to_numpy()
+    in_window = (times >= SIGNAL_START) & (times <= window_end)
+    mom = frame["mom15"].to_numpy(dtype=float)
+    thresh = frame["thresh"].to_numpy(dtype=float)
+    vol_sma20 = frame["vol_sma20"].to_numpy(dtype=float)
+    vwap = frame["vwap"].to_numpy(dtype=float)
+    close = frame["exec_close"].to_numpy(dtype=float)
+    volume = frame["vol_signal"].to_numpy(dtype=float)
+    eligible = (
+        in_window
+        & ~frame["isolated_spike"].to_numpy(dtype=bool)
+        & ~(np.isnan(mom) | np.isnan(thresh) | np.isnan(vol_sma20) | np.isnan(vwap) | np.isnan(close) | np.isnan(volume))
+    )
+    if enforce_warmup:
+        eligible[: warmup_start_index()] = False
+    vol_ok = eligible & (volume > VOLUME_MULTIPLE * vol_sma20)
+    out[vol_ok & (mom > thresh) & (close > vwap)] = 1
+    out[vol_ok & (mom < -thresh) & (close < vwap)] = -1
+    return out
+
+
 def raw_signals(
     df: pd.DataFrame,
     *,
@@ -151,14 +193,8 @@ def raw_signals(
         cap_mode=cap_mode,
     )
     ends = session_ends(frame["date"], frame["time"])
-    found: list[tuple[int, int]] = []
-    for i in range(len(frame)):
-        row = frame.iloc[i]
-        day = str(row["date"])
-        side = entry_signal(row, ends.get(day, "00:00"), position=i, enforce_warmup=enforce_warmup)
-        if side:
-            found.append((i, side))
-    return found
+    codes = _signal_codes(frame, ends, enforce_warmup=enforce_warmup)
+    return [(int(idx), int(codes[idx])) for idx in np.flatnonzero(codes)]
 
 
 def run(
@@ -211,6 +247,18 @@ def run(
         cap_mode=chosen.cap_mode,
     )
     ends = session_ends(frame["date"], frame["time"])
+    codes = _signal_codes(frame, ends, enforce_warmup=enforce_warmup)
+    dates = frame["date"].astype(str).to_numpy()
+    times = frame["time"].astype(str).to_numpy()
+    opens = frame["exec_open"].to_numpy(dtype=float)
+    highs = frame["exec_high"].to_numpy(dtype=float)
+    lows = frame["exec_low"].to_numpy(dtype=float)
+    closes = frame["exec_close"].to_numpy(dtype=float)
+    session_last = (
+        frame["session_last"].fillna(False).to_numpy(dtype=bool)
+        if "session_last" in frame.columns
+        else None
+    )
     blocked = blackout or set()
     trades: list[dict] = []
     done: dict[str, int] = {}
@@ -218,8 +266,7 @@ def run(
     i = 0
     last = len(frame) - 1
     while i < last:
-        row = frame.iloc[i]
-        day = str(row["date"])
+        day = str(dates[i])
         if day in blocked or done.get(day, 0) >= MAX_COMPLETED_TRADES_PER_DAY:
             i += 1
             continue
@@ -227,31 +274,37 @@ def run(
         if blocks_entry(breaker, state):
             i += 1
             continue
-        side = entry_signal(row, ends.get(day, "00:00"), position=i, enforce_warmup=enforce_warmup)
+        side = int(codes[i])
         if side == 0:
             i += 1
             continue
         entry_idx = i + 1
-        if str(frame.iloc[entry_idx]["date"]) != day:
+        if str(dates[entry_idx]) != day:
             i += 1
             continue
-        stop_exit = walk_exit(frame, entry_idx, side, day, "stop", chosen.stop, chosen.target, hold_bars)
-        close_exit = walk_exit(frame, entry_idx, side, day, "close", chosen.stop, chosen.target, hold_bars)
+        stop_exit = walk_exit_arrays(
+            dates, opens, highs, lows, closes, session_last,
+            entry_idx, side, day, "stop", chosen.stop, chosen.target, hold_bars,
+        )
+        close_exit = walk_exit_arrays(
+            dates, opens, highs, lows, closes, session_last,
+            entry_idx, side, day, "close", chosen.stop, chosen.target, hold_bars,
+        )
         if stop_exit is None or close_exit is None:
             # The position is still open at the cut. Do not reuse its bars.
-            while i < last and str(frame.iloc[i]["date"]) == day:
+            while i < last and str(dates[i]) == day:
                 i += 1
             continue
         exit_idx, stop_px, stop_reason = stop_exit
         close_idx, close_px, close_reason = close_exit
-        entry = float(frame.iloc[entry_idx]["exec_open"])
+        entry = float(opens[entry_idx])
         gross_stop = side * (stop_px / entry - 1.0)
         gross_close = side * (close_px / entry - 1.0)
         net_stop = net_of_commission(gross_stop, cost_per_side)
         trades.append(
             {
                 "date": day,
-                "signal_time": str(row["time"]),
+                "signal_time": str(times[i]),
                 "signal_idx": i,
                 "side": "long" if side == 1 else "short",
                 "entry_idx": entry_idx,

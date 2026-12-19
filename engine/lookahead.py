@@ -60,9 +60,13 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
     out = np.zeros(n, dtype=int)
     if n == 0:
         return out
-    dates = frame["date"].astype(str).to_numpy()
+    dates = frame["date"].astype(str)
     times = frame["time"].astype(str).to_numpy()
-    window_end = np.array([ends.get(day, "00:00") for day in dates])
+    unique_ends = set(ends.values())
+    if len(unique_ends) == 1 and set(dates.unique()).issubset(ends):
+        window_end = next(iter(unique_ends))
+    else:
+        window_end = dates.map(ends).fillna("00:00").to_numpy()
     in_window = (times >= SIGNAL_START) & (times <= window_end)
     volume_column = "vol_signal" if "vol_signal" in frame.columns else "vol_causal"
     finite = np.ones(n, dtype=bool)

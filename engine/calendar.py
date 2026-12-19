@@ -14,6 +14,7 @@ PINNED_EXCHANGE_CALENDARS = "4.13.1"
 NYSE_CALENDAR = "XNYS"
 
 _CALENDAR = None
+_CLOSE_CACHE: dict[tuple[int, str], str | None] = {}
 
 
 def nyse():
@@ -33,14 +34,21 @@ def nyse():
 
 
 def is_session(day: str) -> bool:
-    return bool(nyse().is_session(pd.Timestamp(day)))
+    return session_close_hhmm(day) is not None
 
 
 def session_close_hhmm(day: str) -> str | None:
     """Official close in America/New_York, or None when the date is not a session."""
     cal = nyse()
-    ts = pd.Timestamp(day)
+    day_key = str(day)
+    cache_key = (id(cal), day_key)
+    if cache_key in _CLOSE_CACHE:
+        return _CLOSE_CACHE[cache_key]
+    ts = pd.Timestamp(day_key)
     if not cal.is_session(ts):
+        _CLOSE_CACHE[cache_key] = None
         return None
     close = cal.session_close(ts).tz_convert("America/New_York")
-    return f"{close.hour:02d}:{close.minute:02d}"
+    result = f"{close.hour:02d}:{close.minute:02d}"
+    _CLOSE_CACHE[cache_key] = result
+    return result

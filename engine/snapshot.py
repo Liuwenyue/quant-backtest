@@ -34,10 +34,12 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
         raise ValueError("refusing run on empty snapshot")
 
     def require_single_value(column: str) -> str:
-        if df[column].isna().any() or df[column].nunique(dropna=False) != 1:
-            values = sorted({str(value) for value in df[column].tolist()})
+        series = df[column]
+        first = series.iloc[0]
+        if pd.isna(first) or not bool(series.eq(first).fillna(False).all()):
+            values = sorted({str(value) for value in series.tolist()})
             raise ValueError(f"refusing mixed snapshots on {column}: {values}")
-        value = str(df[column].iloc[0]).strip()
+        value = str(first).strip()
         if not value:
             raise ValueError(f"refusing blank snapshot {column}")
         return value
@@ -51,12 +53,16 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
                 raise ValueError(f"missing Eastmoney {field}")
             require_single_value(field)
 
-    from engine.clean import assert_single_feed
-
-    assert_single_feed(df)
-    if "feed" not in df.columns or df["feed"].isna().any() or df["feed"].nunique(dropna=False) != 1:
+    if "feed" not in df.columns:
         raise ValueError("refusing run without a single feed stamp")
-    feed_tape = tape_of(str(df["feed"].iloc[0]))
+    feed_series = df["feed"]
+    first_feed = feed_series.iloc[0]
+    if pd.isna(first_feed) or not bool(feed_series.eq(first_feed).fillna(False).all()):
+        from engine.clean import assert_single_feed
+
+        assert_single_feed(df)
+        raise ValueError("refusing run without a single feed stamp")
+    feed_tape = tape_of(str(first_feed))
     if source_tape != feed_tape:
         raise ValueError(
             f"snapshot source {source_tape} differs from feed {feed_tape} (Yahoo, IEX, Eastmoney)"
