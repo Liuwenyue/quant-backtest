@@ -259,6 +259,9 @@ def main() -> None:
         ("prior_day", {"cap_mode": "prior_day"}),
         ("borrow", {"borrow_annual": 0.01}),
         ("breaker", {"breaker": {"daily_loss": 0.01}}),
+        ("circuit_breaker", {"circuit_breaker": True}),
+        ("daily_loss_limit", {"daily_loss_limit": 0.02}),
+        ("consecutive_stop_limit", {"consecutive_stop_limit": 2}),
         ("cap sweep", {"cap_multiple": 1}),
         ("bad stop", {"stop": 0}),
         ("bad hold", {"hold": 0}),
@@ -272,6 +275,58 @@ def main() -> None:
     capped = service.run_request({"book": "corrected", "cap_multiple": CAP_MULTIPLE})
     if not capped["rules"]["locked"] or capped["trade_count"] != 55:
         fail("engine-default cap_multiple was treated as a sweep")
+
+    off_json_name, off_json_text, off_json_ct = service.export_report(
+        {"kind": "official", "blackout": "none", "format": "json"}
+    )
+    if not off_json_name.startswith("OFFICIAL-") or not off_json_name.endswith(".json") or "json" not in off_json_ct:
+        fail(f"official json export {off_json_name} {off_json_ct}")
+    off_report = json.loads(off_json_text)
+    if off_report["official"] is not True or off_report["trade_count"] != 56 or len(off_report["trades"]) != 56:
+        fail(f"official none json {off_report['official']} {off_report['trade_count']}")
+    if off_report["summary"]["published_sum_pct"] != 0.034 or off_report["summary"]["source_column"] != "net_pct":
+        fail(f"official none json summary {off_report['summary']}")
+    if off_report["borrow_annual"] != 0 or off_report["feed"] != "yahoo" or not off_report["snapshot_sha256"]:
+        fail(f"official none json identity {off_report['snapshot_sha256']}")
+
+    ho_name, ho_text, _ = service.export_report({"kind": "official", "blackout": "handover", "format": "json"})
+    ho_report = json.loads(ho_text)
+    if not ho_name.startswith("OFFICIAL-") or ho_report["official"] is not True or ho_report["trade_count"] != 38:
+        fail(f"official handover json {ho_name} {ho_report['trade_count']}")
+    if ho_report["summary"]["published_sum_pct"] != 0.369:
+        fail(f"official handover json sum {ho_report['summary']}")
+
+    corr_name, corr_text, _ = service.export_report({"kind": "corrected", "blackout": "none", "format": "json"})
+    corr_report = json.loads(corr_text)
+    if not corr_name.startswith("NOT-OFFICIAL-") or corr_report["official"] is not False:
+        fail(f"corrected json flagged official {corr_name}")
+    if corr_report["summary"]["source_column"] != "net_stop" or corr_report["summary"]["published_sum_pct"] != 3.1828:
+        fail(f"corrected json summary {corr_report['summary']}")
+    if corr_report["summary"]["close_published_sum_pct"] != 3.1217:
+        fail(f"corrected json close summary {corr_report['summary']}")
+    corr_grid = {row["cost_pct"]: row["net_pct"] for row in corr_report["summary"]["fee_grid_stop"]}
+    if corr_grid != {0.03: 3.1828, 0.05: 0.9828, 0.10: -4.5172}:
+        fail(f"corrected json fee grid {corr_grid}")
+
+    exp_name, exp_text, _ = service.export_report(
+        {"kind": "legacy", "blackout": "none", "cap_mode": CAP_EXPANDING, "format": "summary_csv"}
+    )
+    if not exp_name.startswith("NOT-OFFICIAL-") or not exp_name.endswith("-summary.csv"):
+        fail(f"expanding summary csv {exp_name}")
+    exp_lines = exp_text.strip().splitlines()
+    if len(exp_lines) != 2 or "snapshot_sha256" not in exp_lines[0] or not exp_lines[1].startswith("False,"):
+        fail(f"expanding summary csv content {exp_lines}")
+
+    for bad_export in (
+        {"kind": "corrected", "daily_loss_limit": 0.02, "format": "json"},
+        {"kind": "corrected", "breaker": True, "format": "json"},
+        {"kind": "corrected", "borrow_annual": 0.01, "format": "json"},
+    ):
+        try:
+            service.export_report(bad_export)
+        except ValueError:
+            continue
+        fail(f"rejected export key accepted {bad_export}")
 
     print("adapter check ok")
     print(

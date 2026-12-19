@@ -8,6 +8,7 @@ const props = defineProps({
   rows: { type: Array, default: () => [] },
   showOther: { type: Boolean, default: false },
   showMom: { type: Boolean, default: false },
+  official: { type: Boolean, default: false },
 });
 
 const { t } = useI18n();
@@ -66,10 +67,38 @@ function toneOf(cell) {
   if (!["gross", "net", "cum"].includes(key)) return "";
   return tone(cell.getValue());
 }
+
+function reasonText(value) {
+  return value ? t(`reason.${value}`) : "—";
+}
 </script>
 
 <template>
-  <div class="table-wrap">
+  <div class="trade-cards" data-testid="trade-stacked-list">
+    <article
+      v-for="(row, index) in rows"
+      :key="`${row.date}-${row.signalTime}-${index}`"
+      class="trade-card"
+    >
+      <div class="trade-card-head">
+        <strong>{{ row.date }} · {{ row.signalTime }}</strong>
+        <span class="badge" :class="official ? 'ok' : 'no'">{{ official ? t("official") : t("notOfficial") }}</span>
+      </div>
+      <dl class="trade-dl">
+        <div><dt>{{ t("col.side") }}</dt><dd>{{ t(`side.${row.side}`) }}</dd></div>
+        <div><dt>{{ t("col.reason") }}</dt><dd>{{ reasonText(row.reason) }}</dd></div>
+        <div><dt>{{ t("col.entry") }}</dt><dd>{{ fmtNum(row.entry, 2) }}</dd></div>
+        <div><dt>{{ t("col.exit") }}</dt><dd>{{ fmtNum(row.exit, 2) }}</dd></div>
+        <div v-if="showOther"><dt>{{ t("col.other") }}</dt><dd>{{ fmtNum(row.exitOther, 2) }}</dd></div>
+        <div v-if="showMom"><dt>{{ t("col.mom") }}</dt><dd>{{ fmtNum(row.mom, 3) }}</dd></div>
+        <div v-if="showMom"><dt>{{ t("col.thresh") }}</dt><dd>{{ fmtNum(row.thresh, 3) }}</dd></div>
+        <div><dt>{{ t("col.gross") }}</dt><dd :class="tone(row.gross)">{{ fmtPct(row.gross, 3) }}</dd></div>
+        <div><dt>{{ t("col.net") }}</dt><dd :class="tone(row.net)">{{ fmtPct(row.net, 3) }}</dd></div>
+        <div><dt>{{ t("col.cum") }}</dt><dd :class="tone(row.cum)">{{ fmtPct(row.cum, 3) }}</dd></div>
+      </dl>
+    </article>
+  </div>
+  <div class="table-wrap trade-table-desktop">
     <table>
       <thead>
         <tr v-for="headerGroup in table.getHeaderGroups()" :key="headerGroup.id">

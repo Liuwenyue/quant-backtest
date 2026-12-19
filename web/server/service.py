@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,9 +50,20 @@ BLACKOUTS = ("none", "session", "handover")
 BOOKS = ("corrected", "legacy")
 RULE_KEYS = ("stop", "target", "hold", "threshold", "cap_mode", "cap_multiple")
 RUN_KEYS = {"blackout", "enforce_warmup", "book", *RULE_KEYS}
-EXPORT_KEYS = {"kind", "layout", "id", *RUN_KEYS}
+EXPORT_KEYS = {"kind", "layout", "format", "id", *RUN_KEYS}
 # The engine rejects borrow kwargs. The breaker is still not a locked limit.
-REJECTED_KEYS = frozenset({"borrow", "borrow_annual", "breaker", "circuit_breaker"})
+REJECTED_KEYS = frozenset(
+    {
+        "borrow",
+        "borrow_annual",
+        "breaker",
+        "circuit_breaker",
+        "daily_loss_limit",
+        "daily_loss_enabled",
+        "consecutive_stop_limit",
+        "consecutive_stop_enabled",
+    }
+)
 
 # Historical files the workbench is allowed to summarize.
 # The vectorbt prefilter file is intentionally absent.
@@ -1351,3 +1363,139 @@ def export_csv(spec: dict) -> tuple[str, str]:
         filename = f"{tag}{book['file']}"
         return filename, frame.to_csv(index=False)
     raise ValueError("export kind must be official, legacy, corrected, or archive")
+
+
+def _snapshot_meta() -> dict:
+    first = _bars_frame().iloc[0]
+    return {
+        "snapshot_sha256": str(first["snapshot_sha256"]),
+        "snapshot_source": str(first["snapshot_source"]),
+        "snapshot_timestamp": str(first["snapshot_timestamp"]),
+        "feed": str(first["feed"]),
+    }
+
+
+def _export_report_data(spec: dict) -> tuple[str, dict]:
+    kind = spec.get("kind")
+    if kind not in ("official", "legacy", "corrected"):
+        raise ValueError("report export kind must be official, legacy, or corrected")
+    snap = _snapshot_meta()
+    if kind in ("official", "legacy"):
+        name = str(spec.get("blackout", "none"))
+        if kind == "official" and name not in ("none", "handover"):
+            raise ValueError("official export blackout must be none or handover")
+        if name not in BLACKOUTS:
+            raise ValueError(f"blackout must be one of {BLACKOUTS}")
+        rules = rules_from_mapping(spec, book="legacy")
+        official = _legacy_is_official(name, rules)
+        if kind == "official" and not official:
+            raise ValueError("official export only allows the locked close-stop parameters")
+        payload = _official_payload(name, rules)
+        stem = f"OFFICIAL-legacy-{name}" if official else f"NOT-OFFICIAL-legacy-{rules['cap_mode']}-{name}"
+        summary = {
+            **payload["summary"],
+            "source_column": "net_pct",
+            "published_sum_pct": payload["summary"]["net_pct"],
+            "published_sum_pct_2dp": payload["summary"]["net_pct_2dp"],
+        }
+        report = {
+            "official": official,
+            "role": "official" if official else "diagnostic",
+            "engine": "engine.legacy.run_close_stops",
+            "book": "legacy",
+            "blackout": name,
+            "rules": {
+                "stop": rules["stop"],
+                "target": rules["target"],
+                "hold": rules["hold"],
+                "threshold": rules["threshold"],
+                "cap_multiple": rules["cap_multiple"],
+                "cap_mode": rules["cap_mode"],
+            },
+            "enforce_warmup": None,
+            "cost_per_side": list(COST_GRID),
+            "borrow_annual": BORROW_ANNUAL,
+            **snap,
+            "trade_count": int(payload["summary"]["trades"]),
+            "summary": summary,
+            "trades": payload["trades"],
+        }
+        return stem, report
+
+    name = str(spec.get("blackout", "none"))
+    if name not in BLACKOUTS:
+        raise ValueError(f"blackout must be one of {BLACKOUTS}")
+    warmup = _warmup_flag(spec.get("enforce_warmup", True))
+    rules = rules_from_mapping(spec, book="corrected")
+    payload = _corrected_payload(name, warmup, rules)
+    stem = f"NOT-OFFICIAL-corrected-{rules['cap_mode']}-{name}"
+    stop_03 = payload["fills"]["stop"]["by_cost"][cost_key(COST_PER_SIDE)]
+    close_03 = payload["fills"]["close"]["by_cost"][cost_key(COST_PER_SIDE)]
+    summary = {
+        "trades": int(payload["trade_count"]),
+        "source_column": "net_stop",
+        "close_source_column": "net_close",
+        "published_sum_pct": stop_03["net_pct"],
+        "published_sum_pct_2dp": stop_03["net_pct_2dp"],
+        "close_published_sum_pct": close_03["net_pct"],
+        "close_published_sum_pct_2dp": close_03["net_pct_2dp"],
+        "fee_grid_stop": payload["fee_grid_stop"],
+        "fee_grid_close": payload["fee_grid_close"],
+    }
+    report = {
+        "official": False,
+        "role": "diagnostic",
+        "engine": "engine.backtest.run",
+        "book": "corrected",
+        "blackout": name,
+        "rules": {
+            "stop": rules["stop"],
+            "target": rules["target"],
+            "hold": rules["hold"],
+            "threshold": rules["threshold"],
+            "cap_multiple": rules["cap_multiple"],
+            "cap_mode": rules["cap_mode"],
+        },
+        "enforce_warmup": bool(warmup),
+        "cost_per_side": list(COST_GRID),
+        "borrow_annual": BORROW_ANNUAL,
+        **snap,
+        "trade_count": int(payload["trade_count"]),
+        "summary": summary,
+        "trades": payload["trades"],
+    }
+    return stem, report
+
+
+def export_report(spec: dict) -> tuple[str, str, str]:
+    """Export trades CSV, reproducible JSON report, or one-row summary CSV."""
+    if not isinstance(spec, dict):
+        raise ValueError("JSON object required")
+    _reject_keys(spec, EXPORT_KEYS)
+    fmt = str(spec.get("format", "csv"))
+    if fmt == "csv":
+        filename, text = export_csv(spec)
+        return filename, text, "text/csv; charset=utf-8"
+    if fmt not in ("json", "summary_csv"):
+        raise ValueError("export format must be csv, json, or summary_csv")
+    stem, report = _export_report_data(spec)
+    if fmt == "json":
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+        return f"{stem}-report.json", text, "application/json; charset=utf-8"
+    row = {
+        "official": report["official"],
+        "role": report["role"],
+        "engine": report["engine"],
+        "book": report["book"],
+        "blackout": report["blackout"],
+        "trades": report["trade_count"],
+        "published_sum_pct": report["summary"]["published_sum_pct"],
+        "published_sum_pct_2dp": report["summary"]["published_sum_pct_2dp"],
+        "source_column": report["summary"]["source_column"],
+        "snapshot_sha256": report["snapshot_sha256"],
+        "snapshot_source": report["snapshot_source"],
+        "snapshot_timestamp": report["snapshot_timestamp"],
+        "feed": report["feed"],
+    }
+    csv_text = pd.DataFrame([row]).to_csv(index=False)
+    return f"{stem}-summary.csv", csv_text, "text/csv; charset=utf-8"

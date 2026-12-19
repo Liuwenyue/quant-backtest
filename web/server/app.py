@@ -124,8 +124,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, service.run_request(body))
                 return
             if parsed.path == "/api/export":
-                filename, text = service.export_csv(body)
-                self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8", filename)
+                filename, text, content_type = service.export_report(body)
+                self._send(200, text.encode("utf-8"), content_type, filename)
                 return
             self._json(404, {"error": "not found"})
         except ValueError as exc:

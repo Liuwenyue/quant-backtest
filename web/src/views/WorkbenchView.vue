@@ -27,6 +27,7 @@ const hold = ref(null);
 const threshold = ref(null);
 const capMode = ref("expanding");
 const current = ref(null);
+const lastRerun = ref(null);
 const running = ref(false);
 const pins = ref([]);
 const day = ref("");
@@ -299,6 +300,17 @@ const vwapCaption = computed(() => {
 const showMom = computed(() => shown.value?.trades.some((row) => row.mom != null));
 const referenceFees = computed(() => reference.value?.fee_grid_stop || []);
 const closeReference = computed(() => reference.value?.fills.close.by_cost["0.0003"]);
+const slotOfficial = computed(() => {
+  const target = lastRerun.value?.blackout === "handover" ? officialHandover.value : officialNone.value;
+  return target ? shapeLegacy(target) : null;
+});
+const slotRerun = computed(() => {
+  const payload = lastRerun.value;
+  if (!payload || payload.official) return null;
+  return payload.shape === "legacy" || payload.fill === "close_checked"
+    ? shapeLegacy(payload)
+    : shapeCorrected(payload);
+});
 
 const comparison = computed(() => {
   const rows = [];
@@ -379,7 +391,7 @@ async function runBacktest() {
   running.value = true;
   error.value = "";
   try {
-    current.value = await postJson("/api/run", {
+    const result = await postJson("/api/run", {
       blackout: blackout.value,
       enforce_warmup: warmup.value,
       book: book.value,
@@ -389,6 +401,8 @@ async function runBacktest() {
       threshold: threshold.value,
       cap_mode: capMode.value,
     });
+    current.value = result;
+    lastRerun.value = result;
     view.value = "run";
   } catch (err) {
     error.value = err.message;
@@ -479,6 +493,14 @@ async function exportEngine() {
 
 async function exportTable() {
   await downloadExport(exportSpec("table"));
+}
+
+async function exportReportJson() {
+  await downloadExport({ ...exportSpec("engine"), format: "json" });
+}
+
+async function exportSummaryCsv() {
+  await downloadExport({ ...exportSpec("engine"), format: "summary_csv" });
 }
 
 onMounted(async () => {
@@ -687,7 +709,44 @@ watch(shown, (value) => {
         <div class="choices">
           <button type="button" class="ghost" @click="exportEngine">{{ t("controls.exportEngine") }}</button>
           <button type="button" class="ghost" @click="exportTable">{{ t("controls.exportTable") }}</button>
+          <button type="button" class="ghost" data-testid="export-json" @click="exportReportJson">{{ t("controls.exportReportJson") }}</button>
+          <button type="button" class="ghost" data-testid="export-summary" @click="exportSummaryCsv">{{ t("controls.exportSummaryCsv") }}</button>
           <button type="button" class="ghost" @click="pin">{{ t("controls.pin") }}</button>
+        </div>
+      </section>
+
+      <section v-if="slotOfficial" class="card" data-testid="official-rerun-slots">
+        <h2>{{ t("compare.slotsTitle") }}</h2>
+        <p class="note">{{ lastRerun && lastRerun.official ? t("compare.slotsSameNote") : t("compare.slotsNote") }}</p>
+        <div class="slot-grid">
+          <article class="slot-card official">
+            <div class="badge-row">
+              <h3>{{ t("compare.slotOfficial") }}</h3>
+              <span class="badge ok">{{ t("official") }}</span>
+            </div>
+            <p class="note">{{ blackoutLabel(slotOfficial.blackout) }} · {{ t("rules.legacy") }}</p>
+            <p class="slot-metric" :class="tone(slotOfficial.summary.net_pct_2dp)">
+              {{ fmtPct(slotOfficial.summary.net_pct_2dp, 2) }}
+              <span>({{ fmtPct(slotOfficial.summary.net_pct, 4) }})</span>
+            </p>
+            <p class="note">{{ slotOfficial.summary.trades }} {{ t("overview.trades") }} · {{ fmtWin(slotOfficial.summary.win_rate, slotOfficial.summary.wins, slotOfficial.summary.trades) }}</p>
+          </article>
+          <article v-if="slotRerun" class="slot-card diagnostic">
+            <div class="badge-row">
+              <h3>{{ t("compare.slotRerun") }}</h3>
+              <span class="badge no">{{ t("notOfficial") }}</span>
+            </div>
+            <p class="note">
+              {{ blackoutLabel(slotRerun.blackout) }} ·
+              {{ slotRerun.book === "legacy" ? t("rules.legacy") : t("rules.corrected") }} ·
+              {{ slotRerun.rules ? t(`rules.cap.${slotRerun.rules.cap_mode}`) : "" }}
+            </p>
+            <p class="slot-metric" :class="tone(slotRerun.summary.net_pct_2dp)">
+              {{ fmtPct(slotRerun.summary.net_pct_2dp, 2) }}
+              <span>({{ fmtPct(slotRerun.summary.net_pct, 4) }})</span>
+            </p>
+            <p class="note">{{ slotRerun.summary.trades }} {{ t("overview.trades") }} · {{ fmtWin(slotRerun.summary.win_rate, slotRerun.summary.wins, slotRerun.summary.trades) }}</p>
+          </article>
         </div>
       </section>
 
@@ -714,7 +773,7 @@ watch(shown, (value) => {
 
       <section class="card">
         <h2>{{ t("col.net") }}</h2>
-        <TradeTable :rows="shown.trades" :show-other="!shown.official" :show-mom="showMom" />
+        <TradeTable :rows="shown.trades" :show-other="!shown.official" :show-mom="showMom" :official="shown.official" />
       </section>
 
       <section class="card diagnostic">
