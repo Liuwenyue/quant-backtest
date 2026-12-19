@@ -207,9 +207,10 @@ def describe_performance(df: pd.DataFrame, trades: pd.DataFrame, net_col: str = 
 def _score_sessions(bars: pd.DataFrame, trades: pd.DataFrame, dates: list[str]) -> dict:
     if not dates:
         raise ValueError("embargo leaves no sessions to score")
-    scored = bars.loc[bars["date"].isin(dates)]
+    day_strings = bars["date"].astype(str)
+    scored = bars.loc[day_strings.isin(dates)]
     if not trades.empty:
-        trades = trades.loc[trades["date"].isin(dates)]
+        trades = trades.loc[trades["date"].astype(str).isin(dates)]
     return {"dates": dates, **describe_performance(scored, trades)}
 
 
@@ -217,9 +218,10 @@ def _evaluate_fold(window: pd.DataFrame, record: EvaluationProtocol) -> dict:
     # Keep embargo bars in the replay so the indicators warm up normally.
     trades = run(window, rules=record.rules)
     split = chronological_split(window, trades)
-    cut = int(window["date"].searchsorted(split["test_dates"][0]))
+    day_strings = window["date"].astype(str)
+    cut = int(day_strings.searchsorted(split["test_dates"][0]))
     width = record.embargo_bars
-    excluded = window["date"].iloc[max(0, cut - width):cut + width].unique().tolist()
+    excluded = day_strings.iloc[max(0, cut - width):cut + width].unique().tolist()
     train, test = purge_trades(trades, cut, record)
     train_days = [d for d in split["train_dates"] if d not in excluded]
     test_days = [d for d in split["test_dates"] if d not in excluded]
@@ -238,7 +240,7 @@ def walk_forward(bars: pd.DataFrame, record: EvaluationProtocol | None = None) -
     assert_snapshot_identity(bars)
     if "interval" in bars and not bars["interval"].isin(["1m"]).all():
         raise ValueError("frozen-rules-v1 requires 1m bars")
-    days = bars["date"]
+    days = bars["date"].astype(str)
     if not days.is_monotonic_increasing:
         raise ValueError("expected chronological session dates")
     # Slice by position. A date-filtered input can retain its original index.

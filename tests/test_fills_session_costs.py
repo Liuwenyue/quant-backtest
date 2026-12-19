@@ -125,6 +125,20 @@ def test_invalid_commission_rejected_even_without_trades(bad_rate):
         commission_grid([], rates=(bad_rate,))
 
 
+def test_costs_reject_boolean_borrow_and_invalid_sensitivity_inputs():
+    from engine.costs import sensitivity_from_gross_percent
+
+    for bad_borrow in (False, True, float("nan"), float("inf"), -0.01):
+        with pytest.raises(ValueError, match="borrow"):
+            net_of_commission(0.01, borrow_annual=bad_borrow)
+    for bad_trades in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="n_trades"):
+            sensitivity_from_gross_percent(1.0, bad_trades)
+    for bad_gross in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="gross_pct_sum"):
+            sensitivity_from_gross_percent(bad_gross, 10)
+
+
 @pytest.mark.parametrize("side,entry,touch,reason", [
     (1, 114, 113.43, "stop"),
     (1, 6, 6.06, "target"),

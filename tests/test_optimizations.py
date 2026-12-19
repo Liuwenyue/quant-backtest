@@ -325,3 +325,30 @@ def test_circuit_breakers_default_off_and_an_explicit_threshold_works():
     base = run(bars)
     assert list(run(bars, breaker=CircuitBreaker())["signal_time"]) == list(base["signal_time"])
     assert list(run(bars, breaker=armed_but_off)["signal_time"]) == list(base["signal_time"])
+
+
+def test_breaker_and_stress_reject_invalid_bounds_and_types():
+    for bad_breaker in (
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=float("nan")),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=float("inf")),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=True),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=0.0),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=True),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=1.5),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=0),
+        CircuitBreaker(daily_loss_enabled=1, daily_loss_limit=0.01),
+    ):
+        with pytest.raises(ValueError):
+            resolve_breaker(bad_breaker)
+
+    for bad_call in (
+        lambda: adverse_gross(100.0, 101.0, 1, -0.01),
+        lambda: adverse_gross(100.0, 101.0, 1, float("nan")),
+        lambda: adverse_gross(100.0, 101.0, 1, True),
+        lambda: adverse_gross(100.0, 101.0, 0, 0.01),
+        lambda: adverse_gross(100.0, 101.0, True, 0.01),
+        lambda: adverse_gross(0.0, 101.0, 1, 0.01),
+        lambda: stress_table(pd.DataFrame(), rates=(-0.001,)),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()

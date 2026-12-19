@@ -121,12 +121,24 @@ def load_dataset(spec: DatasetSpec | str, *, root: Path = ROOT) -> pd.DataFrame:
     resolved = get_dataset_spec(spec) if isinstance(spec, str) else spec
     if not isinstance(resolved, DatasetSpec):
         raise TypeError("spec must be a DatasetSpec or a registered dataset name")
+    if not str(resolved.name).strip() or not str(resolved.symbol).strip():
+        raise ValueError("dataset spec requires non-empty name and symbol")
     tape = tape_of(resolved.feed)
     path = _resolve_local_path(resolved.relative_path, root)
     df = _read_snapshot(path)
     missing = [column for column in REQUIRED_DATASET_COLUMNS if column not in df.columns]
     if df.empty or missing:
         raise ValueError(f"empty dataset or missing required columns {missing}")
+    for stamp_col in ("ts", "date", "time"):
+        if df[stamp_col].isna().any() or df[stamp_col].astype(str).str.strip().eq("").any():
+            raise ValueError(f"missing or blank {stamp_col} in dataset {resolved.name!r}")
+    ts_parsed = pd.to_datetime(df["ts"], utc=True, format="ISO8601")
+    if ts_parsed.isna().any() or not ts_parsed.is_monotonic_increasing or ts_parsed.duplicated().any():
+        raise ValueError(f"expected unique, increasing ts in dataset {resolved.name!r}")
+    if not df["date"].astype(str).str.fullmatch(r"\d{4}-\d{2}-\d{2}").all():
+        raise ValueError(f"invalid date format in dataset {resolved.name!r}; expected YYYY-MM-DD")
+    if not df["time"].astype(str).str.fullmatch(r"\d{2}:\d{2}").all():
+        raise ValueError(f"invalid time format in dataset {resolved.name!r}; expected HH:MM")
     ohlcv = ["open", "high", "low", "close", "volume"]
     df[ohlcv] = df[ohlcv].apply(pd.to_numeric, errors="raise")
     valid = (
@@ -177,6 +189,10 @@ def compare_overlap(bars: pd.DataFrame, reference: pd.DataFrame) -> dict[str, in
             "vol": pd.to_numeric(reference[right_vol], errors="raise").to_numpy(dtype=float),
         }
     )
+    if left["ts_key"].isna().any() or left["ts_key"].duplicated().any():
+        raise ValueError("bars contains missing or duplicate timestamps")
+    if right["ts_key"].isna().any() or right["ts_key"].duplicated().any():
+        raise ValueError("reference contains missing or duplicate timestamps")
     merged = left.merge(right, on="ts_key", how="inner", suffixes=("_left", "_right"))
     if merged.empty:
         return {

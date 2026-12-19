@@ -189,3 +189,54 @@ def test_snapshot_identity_rejects_empty_and_blank_fields():
     eastmoney_blank["interval"] = " "
     with pytest.raises(ValueError, match="blank snapshot interval"):
         assert_snapshot_identity(eastmoney_blank)
+
+
+def test_dataset_loader_and_overlap_reject_blank_unordered_or_duplicate_timestamps(tmp_path: Path):
+    valid_row = {
+        "ts": "2026-11-02T14:30:00Z",
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.5,
+        "volume": 100.0,
+        "date": "2026-11-02",
+        "time": "09:30",
+    }
+    ok_path = tmp_path / "ok.csv"
+    pd.DataFrame([valid_row]).to_csv(ok_path, index=False)
+    with pytest.raises(ValueError, match="name and symbol"):
+        load_dataset(DatasetSpec(" ", "ok.csv", "iex", "NVDA"), root=tmp_path)
+    with pytest.raises(ValueError, match="name and symbol"):
+        load_dataset(DatasetSpec("ok", "ok.csv", "iex", " "), root=tmp_path)
+
+    nan_ts = tmp_path / "nan_ts.csv"
+    pd.DataFrame([valid_row, {**valid_row, "ts": None, "time": "09:31"}]).to_csv(nan_ts, index=False)
+    with pytest.raises(ValueError, match="missing or blank ts"):
+        load_dataset(DatasetSpec("nan_ts", "nan_ts.csv", "iex", "NVDA"), root=tmp_path)
+
+    unordered = tmp_path / "unordered.csv"
+    pd.DataFrame(
+        [
+            {**valid_row, "ts": "2026-11-02T14:31:00Z", "time": "09:31"},
+            valid_row,
+        ]
+    ).to_csv(unordered, index=False)
+    with pytest.raises(ValueError, match="unique, increasing ts"):
+        load_dataset(DatasetSpec("unordered", "unordered.csv", "iex", "NVDA"), root=tmp_path)
+
+    dup = tmp_path / "dup.csv"
+    pd.DataFrame([valid_row, valid_row]).to_csv(dup, index=False)
+    with pytest.raises(ValueError, match="unique, increasing ts"):
+        load_dataset(DatasetSpec("dup", "dup.csv", "iex", "NVDA"), root=tmp_path)
+
+    bad_date = tmp_path / "bad_date.csv"
+    pd.DataFrame([{**valid_row, "date": "2026/11/02"}]).to_csv(bad_date, index=False)
+    with pytest.raises(ValueError, match="invalid date format"):
+        load_dataset(DatasetSpec("bad_date", "bad_date.csv", "iex", "NVDA"), root=tmp_path)
+
+    dup_frame = pd.DataFrame([valid_row, valid_row])
+    single_frame = pd.DataFrame([valid_row])
+    with pytest.raises(ValueError, match="duplicate timestamps"):
+        compare_overlap(dup_frame, single_frame)
+    with pytest.raises(ValueError, match="duplicate timestamps"):
+        compare_overlap(single_frame, dup_frame)

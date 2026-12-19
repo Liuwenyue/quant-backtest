@@ -161,3 +161,15 @@ def test_report_includes_evaluation_protocol_and_keeps_locked_baseline(capsys):
     assert "evaluation protocol, not a PnL baseline" in output
     assert "sessions=19" in output
     assert "This window alone is not out-of-sample confirmation." in output
+
+
+def test_walk_forward_accepts_date_objects_in_date_column():
+    bars, _ = _minute_bars()
+    bars_with_date_objects = bars.copy()
+    bars_with_date_objects["date"] = pd.to_datetime(bars["date"]).dt.date
+    expected = walk_forward(bars, FROZEN_V1)
+    actual = walk_forward(bars_with_date_objects, FROZEN_V1)
+    assert actual["status"] == expected["status"]
+    assert len(actual["folds"]) == len(expected["folds"])
+    assert actual["folds"][0]["train"]["dates"] == expected["folds"][0]["train"]["dates"]
+    assert actual["folds"][0]["test"]["dates"] == expected["folds"][0]["test"]["dates"]
