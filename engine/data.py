@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
+import math
 import re
 from io import BytesIO
 from pathlib import Path
@@ -11,6 +13,8 @@ import numpy as np
 import pandas as pd
 
 from engine.calendar import nyse
+from engine.constants import CAP_MULTIPLE, HOLD_BARS, ORIGINAL_BLACKOUT, STOP, TARGET, THRESH_FLOOR
+from engine.snapshot import assert_snapshot_identity, tape_of
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,6 +22,36 @@ BARS_V3 = "NVDA_v3_clean_bars.csv"
 TRADES_NO_BLACKOUT = "NVDA_v3_clean_noblackout_trades.csv"
 TRADES_BLACKOUT = "NVDA_v3_clean_blackout_trades.csv"
 TRADES_VBT_PREFILTER = "NVDA_vbt_trades.csv"
+
+REQUIRED_DATASET_COLUMNS = ("ts", "open", "high", "low", "close", "volume", "date", "time")
+DERIVED_DATASET_COLUMNS = ("vol_cap", "typ", "pv", "vwap", "atr", "atr_pct", "thresh", "mom15", "vol_sma20")
+
+
+@dataclass(frozen=True)
+class DatasetSpec:
+    """Named local bar snapshot specification. Never opens a network socket."""
+
+    name: str
+    relative_path: str
+    feed: str
+    symbol: str
+
+
+DATASET_REGISTRY: dict[str, DatasetSpec] = {
+    "nvda_v3_clean_yahoo": DatasetSpec(
+        name="nvda_v3_clean_yahoo",
+        relative_path=BARS_V3,
+        feed="yahoo",
+        symbol="NVDA",
+    ),
+}
+
+
+def get_dataset_spec(name: str) -> DatasetSpec:
+    """Look up a registered local dataset by its stable name."""
+    if name not in DATASET_REGISTRY:
+        raise KeyError(f"unknown dataset {name!r}; registered: {sorted(DATASET_REGISTRY)}")
+    return DATASET_REGISTRY[name]
 
 
 def sha256(path: Path) -> str:
@@ -63,6 +97,179 @@ def load_trades(name: str) -> pd.DataFrame:
     if "date" in df.columns:
         df["date"] = df["date"].astype(str)
     return df
+
+
+def _resolve_local_path(relative_path: str, root: Path) -> Path:
+    rel = Path(relative_path)
+    if rel.is_absolute():
+        raise ValueError("dataset relative_path must be repo-relative, not absolute")
+    base = root.resolve()
+    target = (base / rel).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"dataset path {relative_path!r} escapes root {base}") from exc
+    return target
+
+
+def load_dataset(spec: DatasetSpec | str, *, root: Path = ROOT) -> pd.DataFrame:
+    """Read one local file. Stamp sha256, source, timestamp, and feed.
+
+    Never performs network IO. Derived columns on non-bundled files are
+    dropped so features and VWAP are recomputed from raw OHLCV.
+    """
+    resolved = get_dataset_spec(spec) if isinstance(spec, str) else spec
+    if not isinstance(resolved, DatasetSpec):
+        raise TypeError("spec must be a DatasetSpec or a registered dataset name")
+    tape = tape_of(resolved.feed)
+    path = _resolve_local_path(resolved.relative_path, root)
+    df = _read_snapshot(path)
+    missing = [column for column in REQUIRED_DATASET_COLUMNS if column not in df.columns]
+    if df.empty or missing:
+        raise ValueError(f"empty dataset or missing required columns {missing}")
+    ohlcv = ["open", "high", "low", "close", "volume"]
+    df[ohlcv] = df[ohlcv].apply(pd.to_numeric, errors="raise")
+    valid = (
+        np.isfinite(df[ohlcv]).all(axis=1)
+        & (df["low"] > 0)
+        & (df["volume"] >= 0)
+        & df["open"].between(df["low"], df["high"])
+        & df["close"].between(df["low"], df["high"])
+    )
+    if not valid.all():
+        raise ValueError(f"invalid OHLCV in dataset {resolved.name!r} at {df.loc[~valid, 'ts'].iloc[0]}")
+    bundled_path = ROOT / BARS_V3
+    is_bundled_v3 = bundled_path.exists() and df["snapshot_sha256"].iloc[0] == sha256(bundled_path)
+    if not is_bundled_v3:
+        drop = [column for column in DERIVED_DATASET_COLUMNS if column in df.columns]
+        if drop:
+            df = df.drop(columns=drop)
+    df["date"] = df["date"].astype(str)
+    df["time"] = df["time"].astype(str)
+    if "vol_raw" not in df.columns or not is_bundled_v3:
+        df["vol_raw"] = df["volume"]
+    df["feed"] = tape
+    df["snapshot_source"] = tape
+    df["snapshot_timestamp"] = str(df["ts"].iloc[-1])
+    if tape == "eastmoney":
+        df["symbol"] = resolved.symbol.upper()
+        if "interval" not in df.columns:
+            df["interval"] = "1m"
+    assert_snapshot_identity(df)
+    return df
+
+
+def compare_overlap(bars: pd.DataFrame, reference: pd.DataFrame) -> dict[str, int]:
+    """Compare close and raw volume on timestamps shared with ``reference``."""
+    left_vol = "vol_raw" if "vol_raw" in bars.columns else "volume"
+    right_vol = "vol_raw" if "vol_raw" in reference.columns else "volume"
+    left = pd.DataFrame(
+        {
+            "ts_key": pd.to_datetime(bars["ts"], utc=True),
+            "close": pd.to_numeric(bars["close"], errors="raise").to_numpy(dtype=float),
+            "vol": pd.to_numeric(bars[left_vol], errors="raise").to_numpy(dtype=float),
+        }
+    )
+    right = pd.DataFrame(
+        {
+            "ts_key": pd.to_datetime(reference["ts"], utc=True),
+            "close": pd.to_numeric(reference["close"], errors="raise").to_numpy(dtype=float),
+            "vol": pd.to_numeric(reference[right_vol], errors="raise").to_numpy(dtype=float),
+        }
+    )
+    merged = left.merge(right, on="ts_key", how="inner", suffixes=("_left", "_right"))
+    if merged.empty:
+        return {
+            "overlap_bars": 0,
+            "overlap_close_mismatches": 0,
+            "overlap_volume_mismatches": 0,
+        }
+    close_diff = ~np.isclose(merged["close_left"], merged["close_right"], rtol=0.0, atol=1e-9)
+    vol_diff = ~np.isclose(merged["vol_left"], merged["vol_right"], rtol=0.0, atol=1e-9)
+    return {
+        "overlap_bars": int(len(merged)),
+        "overlap_close_mismatches": int(close_diff.sum()),
+        "overlap_volume_mismatches": int(vol_diff.sum()),
+    }
+
+
+def replay_dataset(
+    spec: DatasetSpec | str,
+    *,
+    root: Path = ROOT,
+    reference: pd.DataFrame | None = None,
+) -> list[dict]:
+    """Replay frozen legacy close-stop rules on one local dataset without retuning.
+
+    Reports both the no-blackout and handover-blackout calendars. Only an
+    exact match to the bundled v3 sha256 and locked 56/38-trade sums receives
+    ``verdict="reproduced_official_book"``; every other file is ``"new_sample"``.
+    """
+    from engine.legacy import run_close_stops
+    from engine.params import CAP_SAME_SESSION
+
+    resolved = get_dataset_spec(spec) if isinstance(spec, str) else spec
+    bars = load_dataset(resolved, root=root)
+    ref_bars = load_bars(BARS_V3) if reference is None else reference
+    overlap = compare_overlap(bars, ref_bars)
+    digest = str(bars["snapshot_sha256"].iloc[0])
+    bundled_digest = sha256(ROOT / BARS_V3)
+    is_bundled = digest == bundled_digest
+
+    rules_locked = {
+        "stop": STOP,
+        "target": TARGET,
+        "hold": HOLD_BARS,
+        "threshold": THRESH_FLOOR,
+        "cap_multiple": CAP_MULTIPLE,
+    }
+    calendars = (
+        ("none", None, TRADES_NO_BLACKOUT),
+        ("handover", set(ORIGINAL_BLACKOUT), TRADES_BLACKOUT),
+    )
+    replays: dict[str, pd.DataFrame] = {}
+    official_matches = is_bundled and overlap["overlap_close_mismatches"] == 0 and overlap["overlap_volume_mismatches"] == 0
+    for label, blocked, trade_file in calendars:
+        if is_bundled:
+            trades = run_close_stops(bars, blocked)
+        else:
+            trades = run_close_stops(bars, blocked, cap_mode=CAP_SAME_SESSION)
+        replays[label] = trades
+        if official_matches:
+            expected = load_trades(trade_file)
+            if len(trades) != len(expected) or not math.isclose(
+                float(trades["net_pct"].sum()) if len(trades) else 0.0,
+                float(expected["net_pct"].sum()),
+                rel_tol=0.0,
+                abs_tol=1e-9,
+            ):
+                official_matches = False
+
+    verdict = "reproduced_official_book" if official_matches else "new_sample"
+    reports: list[dict] = []
+    for label, _blocked, _trade_file in calendars:
+        trades = replays[label]
+        reports.append(
+            {
+                "dataset_name": resolved.name,
+                "sha256": digest,
+                "feed": str(bars["feed"].iloc[0]),
+                "symbol": resolved.symbol,
+                "sessions": int(bars["date"].nunique()),
+                "first_ts": str(bars["ts"].iloc[0]),
+                "last_ts": str(bars["ts"].iloc[-1]),
+                "engine": "engine.legacy.run_close_stops",
+                "rules_locked": dict(rules_locked),
+                "blackout": label,
+                "trades": int(len(trades)),
+                "sum_net_pct": float(trades["net_pct"].sum()) if len(trades) else 0.0,
+                "overlap_bars": overlap["overlap_bars"],
+                "overlap_close_mismatches": overlap["overlap_close_mismatches"],
+                "overlap_volume_mismatches": overlap["overlap_volume_mismatches"],
+                "verdict": verdict,
+            }
+        )
+    return reports
 
 
 def trade_summary(df: pd.DataFrame, net_col: str = "net_pct") -> dict:
