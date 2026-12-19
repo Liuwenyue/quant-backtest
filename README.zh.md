@@ -111,9 +111,12 @@ Python 入口为 `engine.data.load_eastmoney`。分时线按收盘时间记录�
 
 - **Purged 滚动评估（`engine.evaluate.walk_forward`）：** 使用事先锁定的 `FROZEN_V1` 与至少 20 根的隔离带（`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`），清除跨边界交易标签；训练集为正而测试集转负时立即停止（`status="stop"`），在当前 19 个交易日样本上 `confirmation` 保持 `False`。
 - **模拟盘适配器（`paper/`）：** 直接调用因果路径 `engine.backtest` 与锁定规则，不重写策略，不调用 `engine.legacy`；拒绝 Yahoo 或混合磁带，拒绝任何实盘主机（只允许 `https://paper-api.alpaca.markets` 与 `https://data.alpaca.markets` 的 `feed=iex`）；仅从环境变量读取 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY`，缺失时在任何 HTTP 请求前退出；本地事件与成交对账日志经脱敏后写入未提交的 `paper_logs/`，每条记录均标注 `not official`。
+- **实盘风控门禁（`live/`）：** 与 `paper/` 和工作台骨架完全隔离。所有实盘下单默认失败关闭（fail-closed），必须同时满足：显式 `LiveConfirmation`（`live=True`、手输标的一致、绑定方向/数量/带时区时间戳，拒绝工作台壳载荷与模拟盘复选框）、事先承诺且独立于 19 日样本的 `PositionLimits`（`max_shares` 与 `max_notional`）、未锁定的持久化手动熔断开关 `KillSwitch`（`manual_halt` 撤掉全部挂单并锁仓，必须经记录日志的 `clear_halt` 解除）以及完整的单磁带 IEX `signal_bar` 审计数据。自动熔断保持默认关闭，未经独立预承诺不可开启；脱敏事件、信号 K 线与成交对账写入未提交的 `live_logs/`，同样标注 `not official`。
 
 ```bash
 # 需要先导出 APCA_API_KEY_ID 和 APCA_API_SECRET_KEY；任一缺失会在发请求前退出
 .venv/bin/python -m paper positions
 .venv/bin/python -m paper cancel <order_id>
+.venv/bin/python -m live positions
+.venv/bin/python -m live halt --operator ops --reason "manual check"
 ```

@@ -111,9 +111,12 @@ These checks do not move the locked baseline (v3 clean, no blackout, 56 trades, 
 
 - **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted 20-bar embargo (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
 - **Paper trading (`paper/`):** delegates signals directly to `engine.backtest` with locked parameters, refuses Yahoo or mixed tapes, rejects live hosts (only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex` are allowed), reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` strictly from the environment, and writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
+- **Gated live operations (`live/`):** separate from `paper/` and the workbench shell. Refuses every live order unless an explicit `LiveConfirmation` (`live=True`, typed symbol matching the order, bound side/qty, timezone-aware timestamp), a precommitted `PositionLimits` record (`max_shares` and `max_notional`, failing closed when absent), an unlatched persistent `KillSwitch` (`manual_halt` cancels open orders and blocks entries until a logged `clear_halt`), and complete single-tape IEX `signal_bar` metadata are all present. Automatic breakers stay off unless independently precommitted. Local redacted audit, signal-bar, and fill-reconciliation logs write under `live_logs/` (uncommitted) with `role="not official"`.
 
 ```bash
 # Requires APCA_API_KEY_ID and APCA_API_SECRET_KEY; exits before any HTTP call when missing
 .venv/bin/python -m paper positions
 .venv/bin/python -m paper cancel <order_id>
+.venv/bin/python -m live positions
+.venv/bin/python -m live halt --operator ops --reason "manual check"
 ```
