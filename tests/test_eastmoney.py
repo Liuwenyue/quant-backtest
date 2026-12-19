@@ -19,6 +19,18 @@ def snapshot(root, interval, stamps):
     return path
 
 
+@pytest.mark.parametrize("column", ["symbol", "interval"])
+def test_normalized_source_requires_eastmoney_identity(tmp_path, column):
+    snapshot(tmp_path, "1m", ["2026-11-25T14:31Z", "2026-11-25T14:32Z"])
+    bars = load_eastmoney("ABC", root=tmp_path).assign(snapshot_source=" EastMoney ")
+    assert_snapshot_identity(bars)
+    with pytest.raises(ValueError, match=column):
+        run(bars.drop(columns=column))
+    bars.loc[1, column] = "other"
+    with pytest.raises(ValueError, match=column):
+        assert_snapshot_identity(bars)
+
+
 def test_snapshot_dst_and_inclusive_session_dates(tmp_path):
     path = snapshot(tmp_path, "1m", ["2026-10-30T13:31:00Z", "2026-11-02T14:31:00Z"])
     df = load_eastmoney("abc", root=tmp_path)

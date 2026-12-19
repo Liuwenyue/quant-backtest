@@ -30,22 +30,26 @@ def assert_snapshot_identity(df: pd.DataFrame) -> None:
     missing = [column for column in SNAPSHOT_COLUMNS if column not in df.columns]
     if missing:
         raise ValueError(f"refusing run without snapshot identity; missing {missing}")
-    columns = list(SNAPSHOT_COLUMNS)
-    if df["snapshot_source"].eq("eastmoney").any():
-        for field in ("symbol", "interval"):
-            if field not in df:
-                raise ValueError(f"missing Eastmoney {field}")
-            columns.append(field)
-    for column in columns:
+
+    def require_single_value(column: str) -> None:
         if df[column].isna().any() or df[column].nunique(dropna=False) != 1:
             values = sorted({str(value) for value in df[column].tolist()})
             raise ValueError(f"refusing mixed snapshots on {column}: {values}")
+
+    for column in SNAPSHOT_COLUMNS:
+        require_single_value(column)
+    source_tape = tape_of(df["snapshot_source"].iloc[0])
+    if source_tape == "eastmoney":
+        for field in ("symbol", "interval"):
+            if field not in df:
+                raise ValueError(f"missing Eastmoney {field}")
+            require_single_value(field)
+
     from engine.clean import assert_single_feed
 
     assert_single_feed(df)
     if "feed" not in df.columns or df["feed"].isna().any() or df["feed"].nunique(dropna=False) != 1:
         raise ValueError("refusing run without a single feed stamp")
-    source_tape = tape_of(str(df["snapshot_source"].iloc[0]))
     feed_tape = tape_of(str(df["feed"].iloc[0]))
     if source_tape != feed_tape:
         raise ValueError(
