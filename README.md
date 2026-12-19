@@ -104,3 +104,16 @@ These checks do not move the locked baseline (v3 clean, no blackout, 56 trades, 
 `NVDA_v3_clean_bars.csv` is the Yahoo minute file the handover cleaned with the lookahead cap (7,231 bars, 2026-11-02 through 2026-11-27). Yahoo minute volume in that note changed on a re-download (2,455 of 7,231 volume values, 126 closes). Do not re-fetch Yahoo and treat the new file as the same sample. Do not tune thresholds on it.
 
 `original/alpaca_validate.py` is the validator as imported. The root `alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
+
+`engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. Only the bundled v3 snapshot matching the 56-trade and 38-trade books reports `verdict="reproduced_official_book"`; every other file reports `"new_sample"`.
+
+## Evaluation protocol and Alpaca Paper adapter
+
+- **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted 20-bar embargo (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
+- **Paper trading (`paper/`):** delegates signals directly to `engine.backtest` with locked parameters, refuses Yahoo or mixed tapes, rejects live hosts (only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex` are allowed), reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` strictly from the environment, and writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
+
+```bash
+# Requires APCA_API_KEY_ID and APCA_API_SECRET_KEY; exits before any HTTP call when missing
+.venv/bin/python -m paper positions
+.venv/bin/python -m paper cancel <order_id>
+```

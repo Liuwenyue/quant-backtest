@@ -104,3 +104,16 @@ Python 入口为 `engine.data.load_eastmoney`。分时线按收盘时间记录�
 `NVDA_v3_clean_bars.csv` 是交接时用“全天中位数封顶”清洗过的 Yahoo 分钟线（7,231 根，2026-11-02 到 2026-11-27）。那份说明里，重新下载后 7,231 根里有 2,455 根成交量变了，126 根收盘价变了。不要再拉 Yahoo，把新文件当成同一样本。不要在这份数据上调阈值。
 
 `original/alpaca_validate.py` 是导入时的验证脚本。根目录的 `alpaca_validate.py` 用当天中位数和滚动中位数标异常，开盘分钟用更松的量检查，把坏 K 线列出来，而不是整份文件判失败。里面不再引用已经作废的 −3.58% 那次运行。
+
+`engine.data.DatasetSpec`、`load_dataset` 与 `replay_dataset` 提供无网络 IO 的命名本地数据集加载与冻结规则重放：强制校验唯一递增时间戳和快照身份，非随包文件会自动丢弃已有派生列再重算特征；只有 sha256 与随包 v3 一致且复现 56 笔 / 38 笔账本时才标注 `verdict="reproduced_official_book"`，其余一律标为 `"new_sample"`。
+
+## 评估协议与 Alpaca Paper 模拟盘
+
+- **Purged 滚动评估（`engine.evaluate.walk_forward`）：** 使用事先锁定的 `FROZEN_V1` 与至少 20 根的隔离带（`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`），清除跨边界交易标签；训练集为正而测试集转负时立即停止（`status="stop"`），在当前 19 个交易日样本上 `confirmation` 保持 `False`。
+- **模拟盘适配器（`paper/`）：** 直接调用因果路径 `engine.backtest` 与锁定规则，不重写策略，不调用 `engine.legacy`；拒绝 Yahoo 或混合磁带，拒绝任何实盘主机（只允许 `https://paper-api.alpaca.markets` 与 `https://data.alpaca.markets` 的 `feed=iex`）；仅从环境变量读取 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY`，缺失时在任何 HTTP 请求前退出；本地事件与成交对账日志经脱敏后写入未提交的 `paper_logs/`，每条记录均标注 `not official`。
+
+```bash
+# 需要先导出 APCA_API_KEY_ID 和 APCA_API_SECRET_KEY；任一缺失会在发请求前退出
+.venv/bin/python -m paper positions
+.venv/bin/python -m paper cancel <order_id>
+```
