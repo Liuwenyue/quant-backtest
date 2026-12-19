@@ -109,6 +109,42 @@ def check_http() -> None:
         if status != 400:
             fail(f"http rejected export key expected 400 got {status}")
 
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "format": "csv", "layout": "unknown"}).encode("utf-8"),
+        )
+        if status != 400:
+            fail(f"http invalid layout expected 400 got {status}")
+
+        for book in ("corrected", "legacy"):
+            status, _, raw = _http_request(
+                port,
+                "POST",
+                "/api/run",
+                json.dumps({"book": book, "blackout": "none", "threshold": 0.5}).encode("utf-8"),
+            )
+            zero_run = json.loads(raw)
+            if status != 200 or zero_run["official"] is not False or zero_run["trades"] != []:
+                fail(f"http zero-trade {book} run {status}")
+            for fmt in ("csv", "json", "summary_csv"):
+                status, headers, raw = _http_request(
+                    port,
+                    "POST",
+                    "/api/export",
+                    json.dumps({"kind": book, "blackout": "none", "threshold": 0.5, "format": fmt}).encode("utf-8"),
+                )
+                disposition = headers.get("Content-Disposition", "")
+                if status != 200 or "NOT-OFFICIAL-" not in disposition:
+                    fail(f"http zero-trade export {book} {fmt} {status} {disposition}")
+                if fmt == "json":
+                    body = json.loads(raw)
+                    if body["official"] is not False or body["trade_count"] != 0 or body["trades"] != []:
+                        fail(f"http zero-trade json {book} {body.get('trade_count')}")
+                elif not raw.decode("utf-8").strip():
+                    fail(f"http zero-trade csv empty header {book} {fmt}")
+
         status, headers, _ = _http_request(
             port,
             "OPTIONS",
@@ -439,12 +475,21 @@ def main() -> None:
         {"kind": "corrected", "daily_loss_limit": 0.02, "format": "json"},
         {"kind": "corrected", "breaker": True, "format": "json"},
         {"kind": "corrected", "borrow_annual": 0.01, "format": "json"},
+        {"kind": "corrected", "format": "csv", "layout": "bad"},
     ):
         try:
             service.export_report(bad_export)
         except ValueError:
             continue
         fail(f"rejected export key accepted {bad_export}")
+
+    # Dynamic rerun cache stays bounded by _RERUN_CACHE_MAX.
+    for step in range(service._RERUN_CACHE_MAX + 5):
+        service._rerun_cache_set(f"synthetic-test-{step}", step)
+    if len(service._RERUN_CACHE) > service._RERUN_CACHE_MAX:
+        fail(f"rerun cache exceeded cap {len(service._RERUN_CACHE)}")
+    for step in range(service._RERUN_CACHE_MAX + 5):
+        service._RERUN_CACHE.pop(f"synthetic-test-{step}", None)
 
     check_http()
     print("adapter check ok")

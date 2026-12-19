@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import threading
 import json
+from collections import OrderedDict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,7 @@ BARS_FILE = "NVDA_v3_clean_bars.csv"
 PRICE_TOL = 0.006
 BLACKOUTS = ("none", "session", "handover")
 BOOKS = ("corrected", "legacy")
+EXPORT_LAYOUTS = ("engine", "table")
 RULE_KEYS = ("stop", "target", "hold", "threshold", "cap_mode", "cap_multiple")
 RUN_KEYS = {"blackout", "enforce_warmup", "book", *RULE_KEYS}
 EXPORT_KEYS = {"kind", "layout", "format", "id", *RUN_KEYS}
@@ -107,6 +109,55 @@ ARCHIVE_BOOKS = (
 
 _LOCK = threading.RLock()
 _CACHE: dict = {}
+_RERUN_CACHE: OrderedDict = OrderedDict()
+_RERUN_CACHE_MAX = 64
+_LEGACY_CSV_COLUMNS = [
+    "date",
+    "signal_time",
+    "side",
+    "entry_idx",
+    "exit_idx",
+    "entry",
+    "exit",
+    "entry_raw",
+    "exit_raw",
+    "reason",
+    "gross",
+    "gross_pct",
+    "net_pct",
+]
+_CORRECTED_CSV_COLUMNS = [
+    "date",
+    "signal_time",
+    "signal_idx",
+    "side",
+    "entry_idx",
+    "exit_idx",
+    "close_exit_idx",
+    "entry",
+    "exit_stop",
+    "exit_close",
+    "reason_stop",
+    "reason_close",
+    "gross_stop",
+    "gross_close",
+    "net_stop",
+    "net_close",
+]
+
+
+def _rerun_cache_get(key: str):
+    if key in _RERUN_CACHE:
+        _RERUN_CACHE.move_to_end(key)
+        return _RERUN_CACHE[key]
+    return None
+
+
+def _rerun_cache_set(key: str, value) -> None:
+    _RERUN_CACHE[key] = value
+    _RERUN_CACHE.move_to_end(key)
+    while len(_RERUN_CACHE) > _RERUN_CACHE_MAX:
+        _RERUN_CACHE.popitem(last=False)
 
 
 def cost_key(rate: float) -> str:
@@ -423,9 +474,15 @@ def _legacy_frame(name: str, rules: dict | None = None) -> pd.DataFrame:
     kwargs = {} if rules is None else rules["kwargs"]
     with _LOCK:
         key = f"legacy:{name}" if not kwargs else f"legacy:{name}:{_stable(kwargs)}"
-        if key not in _CACHE:
-            _CACHE[key] = run_close_stops(_bars_frame(), blackout_set(name), **kwargs)
-        return _CACHE[key]
+        if not kwargs:
+            if key not in _CACHE:
+                _CACHE[key] = run_close_stops(_bars_frame(), blackout_set(name))
+            return _CACHE[key]
+        cached = _rerun_cache_get(key)
+        if cached is None:
+            cached = run_close_stops(_bars_frame(), blackout_set(name), **kwargs)
+            _rerun_cache_set(key, cached)
+        return cached
 
 
 def _corrected_frame(name: str, enforce_warmup: bool = True, rules: dict | None = None) -> pd.DataFrame:
@@ -433,15 +490,26 @@ def _corrected_frame(name: str, enforce_warmup: bool = True, rules: dict | None 
     with _LOCK:
         suffix = _stable(kwargs)
         key = f"corrected:{name}:{int(bool(enforce_warmup))}" if not suffix else f"corrected:{name}:{int(bool(enforce_warmup))}:{suffix}"
-        if key not in _CACHE:
-            _CACHE[key] = run(
+        if not suffix:
+            if key not in _CACHE:
+                _CACHE[key] = run(
+                    _bars_frame(),
+                    blackout=blackout_set(name),
+                    cost_per_side=COST_PER_SIDE,
+                    enforce_warmup=bool(enforce_warmup),
+                )
+            return _CACHE[key]
+        cached = _rerun_cache_get(key)
+        if cached is None:
+            cached = run(
                 _bars_frame(),
                 blackout=blackout_set(name),
                 cost_per_side=COST_PER_SIDE,
                 enforce_warmup=bool(enforce_warmup),
                 **kwargs,
             )
-        return _CACHE[key]
+            _rerun_cache_set(key, cached)
+        return cached
 
 
 def _cap_pair_frames(book: str, name: str, enforce_warmup: bool, rules: dict) -> dict:
@@ -450,18 +518,32 @@ def _cap_pair_frames(book: str, name: str, enforce_warmup: bool, rules: dict) ->
     warm = int(bool(enforce_warmup)) if book == "corrected" else "na"
     key = f"pair:{book}:{name}:{warm}:{_stable(numeric)}"
     with _LOCK:
-        if key not in _CACHE:
+        if not numeric:
+            if key not in _CACHE:
+                if book == "legacy":
+                    _CACHE[key] = rerun_legacy_caps(_bars_frame(), blackout_set(name))
+                else:
+                    _CACHE[key] = rerun_corrected_caps(
+                        _bars_frame(),
+                        blackout_set(name),
+                        COST_PER_SIDE,
+                        enforce_warmup=bool(enforce_warmup),
+                    )
+            return _CACHE[key]
+        cached = _rerun_cache_get(key)
+        if cached is None:
             if book == "legacy":
-                _CACHE[key] = rerun_legacy_caps(_bars_frame(), blackout_set(name), **numeric)
+                cached = rerun_legacy_caps(_bars_frame(), blackout_set(name), **numeric)
             else:
-                _CACHE[key] = rerun_corrected_caps(
+                cached = rerun_corrected_caps(
                     _bars_frame(),
                     blackout_set(name),
                     COST_PER_SIDE,
                     enforce_warmup=bool(enforce_warmup),
                     **numeric,
                 )
-        return _CACHE[key]
+            _rerun_cache_set(key, cached)
+        return cached
 
 
 def _archive_frame(book_id: str) -> tuple[dict, pd.DataFrame]:
@@ -582,6 +664,10 @@ def _rule_levels(side: str, entry: float, stop: float = STOP, target: float = TA
 
 
 def _legacy_mode_summary(frame: pd.DataFrame) -> dict:
+    if frame.empty:
+        summary = _summarize([], [])
+        summary["max_drawdown_pct"] = 0.0
+        return summary
     dates = [str(value) for value in frame["date"]]
     times = [str(value) for value in frame["signal_time"]]
     nets = [float(value) for value in frame["net_pct"]]
@@ -594,6 +680,10 @@ def _legacy_mode_summary(frame: pd.DataFrame) -> dict:
 
 def _corrected_mode_summary(frame: pd.DataFrame) -> dict:
     """Stop-or-gap fill at the locked commission. Same reduction as the fee card."""
+    if frame.empty:
+        summary = _summarize([], [])
+        summary["max_drawdown_pct"] = 0.0
+        return summary
     dates = [str(value) for value in frame["date"]]
     times = [str(value) for value in frame["signal_time"]]
     grosses = [float(value) for value in frame["gross_stop"]]
@@ -679,14 +769,18 @@ def _official_payload(name: str, rules: dict | None = None) -> dict:
     if filename:
         stored = load_trades(filename)
         replay_matches = (
-            list(frame["signal_time"]) == list(stored["signal_time"])
+            not frame.empty
+            and list(frame["signal_time"]) == list(stored["signal_time"])
             and list(frame["net_pct"]) == list(stored["net_pct"])
             and list(frame["side"]) == list(stored["side"])
         )
-    dates = [str(value) for value in frame["date"]]
-    times = [str(value) for value in frame["signal_time"]]
-    nets = [float(value) for value in frame["net_pct"]]
-    grosses = [float(value) for value in frame["gross_pct"]]
+    if frame.empty:
+        dates, times, nets, grosses = [], [], [], []
+    else:
+        dates = [str(value) for value in frame["date"]]
+        times = [str(value) for value in frame["signal_time"]]
+        nets = [float(value) for value in frame["net_pct"]]
+        grosses = [float(value) for value in frame["gross_pct"]]
     summary = _summarize(nets, grosses)
     curve, max_dd = _equity(dates, times, nets)
     summary["max_drawdown_pct"] = max_dd
@@ -743,10 +837,13 @@ def _official_payload(name: str, rules: dict | None = None) -> dict:
 def _corrected_payload(name: str, enforce_warmup: bool = True, rules: dict | None = None) -> dict:
     rules = rules or rules_from_mapping({}, book="corrected")
     frame = _corrected_frame(name, enforce_warmup, rules)
-    dates = [str(value) for value in frame["date"]]
-    times = [str(value) for value in frame["signal_time"]]
-    stop_gross = [float(value) for value in frame["gross_stop"]]
-    close_gross = [float(value) for value in frame["gross_close"]]
+    if frame.empty:
+        dates, times, stop_gross, close_gross = [], [], [], []
+    else:
+        dates = [str(value) for value in frame["date"]]
+        times = [str(value) for value in frame["signal_time"]]
+        stop_gross = [float(value) for value in frame["gross_stop"]]
+        close_gross = [float(value) for value in frame["gross_close"]]
     stop_view = _fill_views(stop_gross, dates, times)
     close_view = _fill_views(close_gross, dates, times)
     rows = []
@@ -1319,6 +1416,8 @@ def export_csv(spec: dict) -> tuple[str, str]:
     _reject_keys(spec, EXPORT_KEYS)
     kind = spec.get("kind")
     layout = spec.get("layout", "engine")
+    if layout not in EXPORT_LAYOUTS:
+        raise ValueError(f"layout must be one of {EXPORT_LAYOUTS}")
     if kind == "official":
         name = spec.get("blackout", "none")
         if name not in ("none", "handover"):
@@ -1328,7 +1427,8 @@ def export_csv(spec: dict) -> tuple[str, str]:
             raise ValueError("official export only allows the locked close-stop parameters")
         frame = _legacy_frame(name, rules)
         filename = f"OFFICIAL-legacy-{name}.csv"
-        return filename, frame.to_csv(index=False)
+        out = pd.DataFrame(columns=_LEGACY_CSV_COLUMNS) if frame.empty else frame
+        return filename, out.to_csv(index=False)
     if kind == "legacy":
         name = spec.get("blackout", "none")
         if name not in BLACKOUTS:
@@ -1336,14 +1436,16 @@ def export_csv(spec: dict) -> tuple[str, str]:
         rules = rules_from_mapping(spec, book="legacy")
         if _legacy_is_official(name, rules):
             frame = _legacy_frame(name, rules)
-            return f"OFFICIAL-legacy-{name}.csv", frame.to_csv(index=False)
+            out = pd.DataFrame(columns=_LEGACY_CSV_COLUMNS) if frame.empty else frame
+            return f"OFFICIAL-legacy-{name}.csv", out.to_csv(index=False)
         frame = _legacy_frame(name, rules)
         filename = f"NOT-OFFICIAL-legacy-{rules['cap_mode']}-{name}.csv"
         if layout == "table":
             payload = _official_payload(name, rules)
-            table = pd.DataFrame(payload["trades"])
+            table = pd.DataFrame(payload["trades"]) if payload["trades"] else pd.DataFrame(columns=_LEGACY_CSV_COLUMNS)
             return filename.replace(".csv", "-table.csv"), table.to_csv(index=False)
-        return filename, frame.to_csv(index=False)
+        out = pd.DataFrame(columns=_LEGACY_CSV_COLUMNS) if frame.empty else frame
+        return filename, out.to_csv(index=False)
     if kind == "corrected":
         name = spec.get("blackout", "none")
         if name not in BLACKOUTS:
@@ -1354,9 +1456,10 @@ def export_csv(spec: dict) -> tuple[str, str]:
         filename = f"NOT-OFFICIAL-corrected-{rules['cap_mode']}-{name}.csv"
         if layout == "table":
             payload = _corrected_payload(name, warmup, rules)
-            table = pd.DataFrame(payload["trades"])
+            table = pd.DataFrame(payload["trades"]) if payload["trades"] else pd.DataFrame(columns=_CORRECTED_CSV_COLUMNS)
             return filename.replace(".csv", "-table.csv"), table.to_csv(index=False)
-        return filename, frame.to_csv(index=False)
+        out = pd.DataFrame(columns=_CORRECTED_CSV_COLUMNS) if frame.empty else frame
+        return filename, out.to_csv(index=False)
     if kind == "archive":
         book, frame = _archive_frame(str(spec.get("id")))
         tag = "NOT-REPLAYED-" if book["unreproducible"] else "HISTORICAL-"
@@ -1480,7 +1583,7 @@ def export_report(spec: dict) -> tuple[str, str, str]:
         raise ValueError("export format must be csv, json, or summary_csv")
     stem, report = _export_report_data(spec)
     if fmt == "json":
-        text = json.dumps(report, ensure_ascii=False, indent=2)
+        text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
         return f"{stem}-report.json", text, "application/json; charset=utf-8"
     row = {
         "official": report["official"],
