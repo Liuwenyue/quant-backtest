@@ -234,6 +234,16 @@ def test_dataset_loader_and_overlap_reject_blank_unordered_or_duplicate_timestam
     with pytest.raises(ValueError, match="invalid date format"):
         load_dataset(DatasetSpec("bad_date", "bad_date.csv", "iex", "NVDA"), root=tmp_path)
 
+    wrong_et_date = tmp_path / "wrong_et_date.csv"
+    pd.DataFrame([{**valid_row, "date": "2026-11-03"}]).to_csv(wrong_et_date, index=False)
+    with pytest.raises(ValueError, match="date column disagrees"):
+        load_dataset(DatasetSpec("wrong_et_date", "wrong_et_date.csv", "iex", "NVDA"), root=tmp_path)
+
+    wrong_et_time = tmp_path / "wrong_et_time.csv"
+    pd.DataFrame([{**valid_row, "time": "14:30"}]).to_csv(wrong_et_time, index=False)
+    with pytest.raises(ValueError, match="time column disagrees"):
+        load_dataset(DatasetSpec("wrong_et_time", "wrong_et_time.csv", "iex", "NVDA"), root=tmp_path)
+
     dup_frame = pd.DataFrame([valid_row, valid_row])
     single_frame = pd.DataFrame([valid_row])
     with pytest.raises(ValueError, match="duplicate timestamps"):

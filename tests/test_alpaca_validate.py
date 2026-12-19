@@ -2,11 +2,14 @@
 
 from datetime import datetime, timedelta, timezone
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
 import alpaca_validate
 from alpaca_validate import check
+from engine.data import DatasetSpec, load_dataset
 
 
 def _day(n=30, volume=1_000, start_hour=14, start_minute=30):
@@ -82,3 +85,52 @@ def test_stale_failed_run_comment_is_gone_from_the_validator():
     assert "-3.58" not in text
     original = open(alpaca_validate.OUT_DIR + "/original/alpaca_validate.py", encoding="utf-8").read()
     assert "-3.58" in original
+
+
+def test_fetch_rest_output_loads_via_dataset_adapter_and_validates_inputs(monkeypatch, tmp_path: Path):
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    payload = {
+        "bars": {
+            "NVDA": [
+                {"t": "2026-11-02T14:30:00Z", "o": 100.0, "h": 100.5, "l": 99.8, "c": 100.2, "v": 1500},
+                {"t": "2026-11-02T14:31:00Z", "o": 100.2, "h": 100.6, "l": 100.1, "c": 100.4, "v": 1600},
+            ]
+        },
+        "next_page_token": None,
+    }
+    monkeypatch.setattr(alpaca_validate.requests, "get", lambda *a, **k: _FakeResp(payload))
+    df = alpaca_validate.fetch_rest("nvda", "key", "secret", "2026-11-02", "2026-11-02")
+    assert list(df.columns) == ["ts", "open", "high", "low", "close", "volume", "et", "date", "time", "feed"]
+
+    csv_path = tmp_path / "alpaca_NVDA_1m_bars.csv"
+    df.to_csv(csv_path, index=False)
+    loaded = load_dataset(
+        DatasetSpec("alpaca_nvda_fixture", "alpaca_NVDA_1m_bars.csv", "iex", "NVDA"),
+        root=tmp_path,
+    )
+    assert len(loaded) == 2
+    assert loaded["feed"].iloc[0] == "iex"
+    assert check(pd.read_csv(csv_path), "NVDA")["verdict"] == "PASS"
+
+    with pytest.raises(ValueError, match="invalid symbol"):
+        alpaca_validate.fetch_rest("../evil", "key", "secret", "2026-11-02", "2026-11-02")
+    with pytest.raises(ValueError, match="must not be after"):
+        alpaca_validate.fetch_rest("NVDA", "key", "secret", "2026-11-05", "2026-11-02")
+
+    loop_payload = {
+        "bars": {"NVDA": payload["bars"]["NVDA"]},
+        "next_page_token": "repeat-token",
+    }
+    monkeypatch.setattr(alpaca_validate.requests, "get", lambda *a, **k: _FakeResp(loop_payload))
+    with pytest.raises(RuntimeError, match="repeated next_page_token"):
+        alpaca_validate.fetch_rest("NVDA", "key", "secret", "2026-11-02", "2026-11-02")

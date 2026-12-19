@@ -139,6 +139,11 @@ def load_dataset(spec: DatasetSpec | str, *, root: Path = ROOT) -> pd.DataFrame:
         raise ValueError(f"invalid date format in dataset {resolved.name!r}; expected YYYY-MM-DD")
     if not df["time"].astype(str).str.fullmatch(r"\d{2}:\d{2}").all():
         raise ValueError(f"invalid time format in dataset {resolved.name!r}; expected HH:MM")
+    et_expected = ts_parsed.dt.tz_convert("America/New_York")
+    if not et_expected.dt.strftime("%Y-%m-%d").eq(df["date"].astype(str)).all():
+        raise ValueError(f"date column disagrees with America/New_York ts in dataset {resolved.name!r}")
+    if not et_expected.dt.strftime("%H:%M").eq(df["time"].astype(str)).all():
+        raise ValueError(f"time column disagrees with America/New_York ts in dataset {resolved.name!r}")
     ohlcv = ["open", "high", "low", "close", "volume"]
     df[ohlcv] = df[ohlcv].apply(pd.to_numeric, errors="raise")
     valid = (
