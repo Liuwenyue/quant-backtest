@@ -26,6 +26,7 @@ from live.broker import (
     validate_live_trading_url,
 )
 from live.risk import (
+    KillSwitch,
     LiveConfirmation,
     LiveGateError,
     PositionLimits,
@@ -33,6 +34,7 @@ from live.risk import (
     parse_live_confirmation,
     resolve_live_breaker,
 )
+from live.reconcile import build_live_reconciliation_row
 from live.runner import LiveSession
 from paper.broker import (
     KEY_ENV_VAR,
@@ -633,3 +635,163 @@ def test_mixed_yahoo_and_iex_bars_rejected_and_official_baseline_unchanged():
     expected_bo = load_trades(TRADES_BLACKOUT)
     assert len(bo) == 38
     assert bo["net_pct"].sum() == pytest.approx(expected_bo["net_pct"].sum(), abs=1e-9)
+
+
+def test_kill_switch_reloads_external_halt_and_corrupt_state_fails_closed(tmp_path):
+    state = _FakeLiveState()
+    server, url = _start_fake_live_server(state)
+    try:
+        bars = _synthetic_iex_day()
+        signal = causal_signals_from_bars(bars, symbol="NVDA")[0]
+        client = _make_client(url)
+        log_dir = tmp_path / "xproc_halt"
+        running_session = LiveSession(client, position_limits=_precommitted_limits(), log_dir=log_dir)
+        assert running_session.kill_switch.is_halted is False
+
+        # Another process engages the kill-switch via the shared state file.
+        external_switch = KillSwitch(log_dir / "kill_switch.json")
+        external_switch.engage(operator="cli-ops", reason="external emergency halt")
+
+        assert running_session.kill_switch.is_halted is True
+        with pytest.raises(LiveGateError, match="kill-switch"):
+            running_session.submit_signal(signal, qty=1, confirmation=_confirmation_for(signal, 1))
+        assert state.requests == []
+
+        # Corrupt state file fails closed instead of silently allowing live orders.
+        (log_dir / "kill_switch.json").write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(LiveGateError, match="corrupt"):
+            running_session.submit_signal(signal, qty=1, confirmation=_confirmation_for(signal, 1))
+        assert state.requests == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_manual_halt_still_latches_and_audits_when_cancel_fails(tmp_path):
+    state = _FakeLiveState()
+    server, url = _start_fake_live_server(state)
+    try:
+        client = _make_client(url)
+        log_dir = tmp_path / "cancel_fail"
+        session = LiveSession(client, position_limits=_precommitted_limits(), log_dir=log_dir)
+
+        def _fail_cancel():
+            raise RuntimeError(f"broker timeout with {FAKE_LIVE_KEY}")
+
+        client.cancel_all_orders = _fail_cancel
+        with pytest.raises(RuntimeError):
+            session.manual_halt(operator="ops", reason="venue outage")
+
+        # Latch stays engaged on disk even though cancel failed.
+        assert session.kill_switch.is_halted is True
+        events_text = (log_dir / "events.jsonl").read_text(encoding="utf-8")
+        assert FAKE_LIVE_KEY not in events_text
+        events = [json.loads(line) for line in events_text.splitlines()]
+        assert any(ev["event"] == "live_manual_halt_cancel_failed" for ev in events)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_precommitted_breaker_state_persists_across_restarts_and_fails_closed_if_corrupt(tmp_path):
+    state = _FakeLiveState()
+    server, url = _start_fake_live_server(state)
+    try:
+        bars = _synthetic_iex_day()
+        signal = causal_signals_from_bars(bars, symbol="NVDA")[0]
+        client = _make_client(url)
+        log_dir = tmp_path / "breaker_persist"
+        record = PrecommittedBreakerRecord(
+            breaker=CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=2),
+            record_id="precommit-breaker-persist-001",
+            independent_of_bundled_window=True,
+        )
+        first = LiveSession(
+            client,
+            position_limits=_precommitted_limits(),
+            breaker_record=record,
+            log_dir=log_dir,
+        )
+        first.record_realized_exit(signal.date, "stop", -0.0056)
+        first.record_realized_exit(signal.date, "gap_stop", -0.0061)
+
+        # A restarted session inherits the persisted day-state and stays blocked.
+        restarted = LiveSession(
+            client,
+            position_limits=_precommitted_limits(),
+            breaker_record=record,
+            log_dir=log_dir,
+        )
+        with pytest.raises(LiveGateError, match="circuit breaker"):
+            restarted.submit_signal(signal, qty=1, confirmation=_confirmation_for(signal, 1))
+        assert state.requests == []
+
+        (log_dir / "day_states.json").write_text("not-json", encoding="utf-8")
+        with pytest.raises(LiveGateError, match="corrupt"):
+            restarted.submit_signal(signal, qty=1, confirmation=_confirmation_for(signal, 1))
+        assert state.requests == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_live_reconciliation_and_client_order_id_validation(tmp_path):
+    state = _FakeLiveState()
+    server, url = _start_fake_live_server(state)
+    try:
+        bars = _synthetic_iex_day()
+        signal = causal_signals_from_bars(bars, symbol="NVDA")[0]
+        conf = _confirmation_for(signal, 2)
+
+        with pytest.raises(ValueError, match="symbol"):
+            build_live_reconciliation_row(
+                signal,
+                {"id": "ord-1", "symbol": "AAPL", "side": "buy", "qty": "2", "filled_avg_price": "101.0", "filled_qty": "2"},
+                conf,
+            )
+        with pytest.raises(ValueError, match="side"):
+            build_live_reconciliation_row(
+                signal,
+                {"id": "ord-1", "symbol": "NVDA", "side": "sell", "qty": "2", "filled_avg_price": "101.0", "filled_qty": "2"},
+                conf,
+            )
+        with pytest.raises(ValueError, match="qty"):
+            build_live_reconciliation_row(
+                signal,
+                {"id": "ord-1", "symbol": "NVDA", "side": "buy", "qty": "5", "filled_avg_price": "101.0", "filled_qty": "5"},
+                conf,
+            )
+        with pytest.raises(ValueError, match="filled_avg_price"):
+            build_live_reconciliation_row(
+                signal,
+                {"id": "ord-1", "symbol": "NVDA", "side": "buy", "qty": "2", "filled_avg_price": "0", "filled_qty": "2"},
+                conf,
+            )
+        with pytest.raises(ValueError, match="filled_qty"):
+            build_live_reconciliation_row(
+                signal,
+                {"id": "ord-1", "symbol": "NVDA", "side": "buy", "qty": "2", "filled_avg_price": "101.0", "filled_qty": "-1"},
+                conf,
+            )
+
+        client = _make_client(url)
+        session = LiveSession(client, position_limits=_precommitted_limits(), log_dir=tmp_path)
+        with pytest.raises(ValueError, match="client_order_id"):
+            session.submit_signal(signal, qty=2, confirmation=conf, client_order_id="bad id with spaces")
+        with pytest.raises(ValueError, match="limit_price"):
+            client.submit_order(
+                symbol="NVDA",
+                side="buy",
+                qty=2,
+                confirmation=conf,
+                order_type="limit",
+                limit_price="100.5",
+            )
+
+        order = session.submit_signal(signal, qty=2, confirmation=conf, client_order_id="coid-001")
+        assert order["symbol"] == "NVDA"
+        post_reqs = [req for req in state.requests if req["method"] == "POST"]
+        assert post_reqs[-1]["body"]["client_order_id"] == "coid-001"
+    finally:
+        server.shutdown()
+        server.server_close()

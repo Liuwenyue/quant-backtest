@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import math
 from pathlib import Path
 
-from engine.breaker import DayState, blocks_entry, note_exit
+from engine.breaker import DayState, blocks_entry
 from live.broker import AlpacaLiveClient
 from live.reconcile import (
     DEFAULT_LIVE_LOG_DIR,
@@ -16,6 +16,7 @@ from live.reconcile import (
     validate_signal_bar,
 )
 from live.risk import (
+    DayStateStore,
     KillSwitch,
     KillSwitchState,
     LiveConfirmation,
@@ -23,10 +24,12 @@ from live.risk import (
     PositionLimits,
     PrecommittedBreakerRecord,
     check_position_limits,
+    parse_live_confirmation,
     resolve_live_breaker,
     validate_position_limits,
     verify_live_confirmation,
 )
+from paper.reconcile import redact_secrets
 from paper.signals import ROLE_NOT_OFFICIAL, PaperSignal, locked_rules_dict
 
 
@@ -77,7 +80,10 @@ class LiveSession:
             Path(log_dir) / "kill_switch.json",
             secrets=client.secret_values(),
         )
-        self._day_states: dict[str, DayState] = {}
+        self._day_states = DayStateStore(
+            Path(log_dir) / "day_states.json",
+            secrets=client.secret_values(),
+        )
 
     def _validate_signal(self, signal: PaperSignal) -> dict[str, object]:
         if not isinstance(signal, PaperSignal):
@@ -108,8 +114,7 @@ class LiveSession:
             raise ValueError("date must be non-empty")
         if isinstance(net, bool) or not isinstance(net, (int, float)) or not math.isfinite(float(net)):
             raise ValueError("net must be a finite number")
-        state = self._day_states.setdefault(day, DayState())
-        note_exit(state, str(reason), float(net))
+        state = self._day_states.record_exit(day, str(reason), float(net))
         self.audit.log_event(
             "live_exit_recorded",
             {
@@ -132,6 +137,7 @@ class LiveSession:
         order_type: str = "market",
         time_in_force: str = "day",
         limit_price: float | None = None,
+        client_order_id: str | None = None,
     ) -> dict:
         signal_bar = self._validate_signal(signal)
         verified = verify_live_confirmation(
@@ -140,8 +146,8 @@ class LiveSession:
             side=signal.order_side,
             qty=qty,
         )
-        if self.kill_switch.is_halted:
-            state = self.kill_switch.state
+        state = self.kill_switch.state
+        if state.halted:
             self.audit.log_event(
                 "live_order_blocked_halt",
                 {
@@ -157,7 +163,7 @@ class LiveSession:
             raise LiveGateError(
                 f"manual kill-switch latch is active ({state.reason}); clear the halt before submitting new entries"
             )
-        day_state = self._day_states.get(signal.date, DayState())
+        day_state = self._day_states.get(signal.date)
         if blocks_entry(self.breaker, day_state):
             self.audit.log_event(
                 "live_order_blocked_breaker",
@@ -218,6 +224,7 @@ class LiveSession:
             order_type=order_type,
             time_in_force=time_in_force,
             limit_price=limit_price,
+            client_order_id=client_order_id,
         )
         order_id = str(order.get("id", ""))
         self.audit.record_signal_bar(
@@ -231,6 +238,7 @@ class LiveSession:
             "live_order_submitted",
             {
                 "order_id": order_id,
+                "client_order_id": client_order_id,
                 "symbol": signal.symbol,
                 "side": signal.side,
                 "order_side": signal.order_side,
@@ -262,11 +270,12 @@ class LiveSession:
         confirmation: LiveConfirmation | Mapping[str, object] | None,
     ) -> LiveReconciliationRow:
         self._validate_signal(signal)
+        parsed = parse_live_confirmation(confirmation)
         verified = verify_live_confirmation(
-            confirmation,
+            parsed,
             symbol=signal.symbol,
             side=signal.order_side,
-            qty=confirmation.qty if isinstance(confirmation, LiveConfirmation) else confirmation.get("qty", 0) if isinstance(confirmation, Mapping) else 0,
+            qty=parsed.qty,
         )
         order = self.client.get_order(order_id)
         row = build_live_reconciliation_row(signal, order, verified)
@@ -298,7 +307,20 @@ class LiveSession:
     def manual_halt(self, *, operator: str, reason: str) -> dict[str, object]:
         """Cancel all open orders and latch the kill-switch until explicitly cleared."""
         state = self.kill_switch.engage(operator=operator, reason=reason)
-        canceled = self.client.cancel_all_orders()
+        try:
+            canceled = self.client.cancel_all_orders()
+        except Exception as exc:
+            self.audit.log_event(
+                "live_manual_halt_cancel_failed",
+                {
+                    "operator": state.operator,
+                    "reason": state.reason,
+                    "updated_at": state.updated_at,
+                    "error": redact_secrets(str(exc), self.client.secret_values()),
+                    "role": ROLE_NOT_OFFICIAL,
+                },
+            )
+            raise
         record = {
             "halted": state.halted,
             "operator": state.operator,

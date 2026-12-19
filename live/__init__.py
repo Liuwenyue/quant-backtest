@@ -22,6 +22,7 @@ from live.reconcile import (
     validate_signal_bar,
 )
 from live.risk import (
+    DayStateStore,
     KillSwitch,
     KillSwitchState,
     LiveConfirmation,
@@ -39,6 +40,7 @@ from live.runner import LiveSession
 __all__ = [
     "AlpacaLiveClient",
     "DEFAULT_LIVE_LOG_DIR",
+    "DayStateStore",
     "KillSwitch",
     "KillSwitchState",
     "LIVE_DATA_URL",

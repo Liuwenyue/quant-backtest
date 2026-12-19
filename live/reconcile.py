@@ -83,10 +83,32 @@ def build_live_reconciliation_row(
     order_id = str(order.get("id", "")).strip()
     if not order_id:
         raise ValueError("order response missing order id")
+    order_symbol = str(order.get("symbol", "") or "").strip().upper()
+    if order_symbol and order_symbol != signal.symbol.strip().upper():
+        raise ValueError(
+            f"order symbol {order_symbol!r} does not match signal symbol {signal.symbol!r}"
+        )
+    order_side = str(order.get("side", "") or "").strip().lower()
+    if order_side and order_side != signal.order_side:
+        raise ValueError(
+            f"order side {order_side!r} does not match signal order_side {signal.order_side!r}"
+        )
+    order_qty = _optional_float(order.get("qty"))
+    if order_qty is not None:
+        if order_qty <= 0:
+            raise ValueError("order qty must be positive")
+        if not math.isclose(order_qty, confirmation.qty, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError(
+                f"order qty {order_qty} does not match confirmation qty {confirmation.qty}"
+            )
     actual_price = _optional_float(order.get("filled_avg_price"))
+    if actual_price is not None and actual_price <= 0:
+        raise ValueError("filled_avg_price must be positive when present")
     filled_qty = _optional_float(order.get("filled_qty"))
     if filled_qty is None:
         filled_qty = 0.0
+    elif filled_qty < 0:
+        raise ValueError("filled_qty must be non-negative")
     price_diff = None
     if actual_price is not None and signal.intended_entry is not None:
         price_diff = round(actual_price - signal.intended_entry, 6)

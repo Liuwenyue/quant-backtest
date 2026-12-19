@@ -12,10 +12,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 import threading
 
-from engine.breaker import CircuitBreaker, resolve_breaker
+from engine.breaker import CircuitBreaker, DayState, note_exit, resolve_breaker
 from paper.reconcile import redact_secrets
 
 _FORBIDDEN_CONFIRMATION_KEYS = frozenset(
@@ -273,6 +275,31 @@ def resolve_live_breaker(record: PrecommittedBreakerRecord | None) -> CircuitBre
     return breaker
 
 
+def _atomic_write_json(path: Path, payload: Mapping[str, object], secrets: tuple[str, ...]) -> None:
+    """Atomically write redacted JSON with fsync using a unique temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+    safe = redact_secrets(raw, secrets)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(safe + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 @dataclass(frozen=True)
 class KillSwitchState:
     halted: bool = False
@@ -282,7 +309,7 @@ class KillSwitchState:
 
 
 class KillSwitch:
-    """Manual kill-switch latch persisted locally until explicitly cleared."""
+    """Manual kill-switch latch persisted locally and reloaded on every read."""
 
     def __init__(self, state_path: Path, *, secrets: tuple[str, ...] = ()) -> None:
         self.state_path = Path(state_path)
@@ -294,7 +321,10 @@ class KillSwitch:
     def _load(self) -> KillSwitchState:
         if not self.state_path.exists():
             return KillSwitchState()
-        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LiveGateError(f"corrupt or unreadable kill-switch state file: {self.state_path}") from exc
         if not isinstance(raw, dict) or not isinstance(raw.get("halted"), bool):
             raise LiveGateError(f"corrupt kill-switch state file: {self.state_path}")
         return KillSwitchState(
@@ -305,21 +335,17 @@ class KillSwitch:
         )
 
     def _save(self, state: KillSwitchState) -> None:
-        raw = json.dumps(asdict(state), ensure_ascii=False, sort_keys=True, indent=2)
-        safe = redact_secrets(raw, self._secrets)
-        tmp_path = self.state_path.with_suffix(".json.tmp")
-        tmp_path.write_text(safe + "\n", encoding="utf-8")
-        tmp_path.replace(self.state_path)
+        _atomic_write_json(self.state_path, asdict(state), self._secrets)
 
     @property
     def state(self) -> KillSwitchState:
         with self._lock:
+            self._state = self._load()
             return self._state
 
     @property
     def is_halted(self) -> bool:
-        with self._lock:
-            return self._state.halted
+        return self.state.halted
 
     def engage(self, *, operator: str, reason: str) -> KillSwitchState:
         clean_op = str(operator).strip()
@@ -352,3 +378,72 @@ class KillSwitch:
             self._save(next_state)
             self._state = next_state
         return next_state
+
+
+class DayStateStore:
+    """Persist per-session realized stop/net state across restarts for precommitted breakers."""
+
+    def __init__(self, state_path: Path, *, secrets: tuple[str, ...] = ()) -> None:
+        self.state_path = Path(state_path)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._secrets = secrets
+        self._lock = threading.Lock()
+
+    def _load_all(self) -> dict[str, DayState]:
+        if not self.state_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LiveGateError(f"corrupt or unreadable breaker day-state file: {self.state_path}") from exc
+        if not isinstance(raw, dict):
+            raise LiveGateError(f"corrupt breaker day-state file: {self.state_path}")
+        states: dict[str, DayState] = {}
+        for day, entry in raw.items():
+            if not isinstance(day, str) or not isinstance(entry, dict):
+                raise LiveGateError(f"corrupt breaker day-state entry in {self.state_path}")
+            realized = entry.get("realized_net")
+            stops = entry.get("consecutive_stops")
+            if (
+                isinstance(realized, bool)
+                or not isinstance(realized, (int, float))
+                or not math.isfinite(float(realized))
+                or isinstance(stops, bool)
+                or not isinstance(stops, int)
+                or stops < 0
+            ):
+                raise LiveGateError(f"corrupt breaker day-state values for {day!r} in {self.state_path}")
+            states[day] = DayState(realized_net=float(realized), consecutive_stops=stops)
+        return states
+
+    def _save_all(self, states: Mapping[str, DayState]) -> None:
+        serialized = {
+            day: {
+                "realized_net": state.realized_net,
+                "consecutive_stops": state.consecutive_stops,
+            }
+            for day, state in sorted(states.items())
+        }
+        _atomic_write_json(self.state_path, serialized, self._secrets)
+
+    def get(self, date: str) -> DayState:
+        day = str(date).strip()
+        with self._lock:
+            states = self._load_all()
+            state = states.get(day)
+            if state is None:
+                return DayState()
+            return DayState(realized_net=state.realized_net, consecutive_stops=state.consecutive_stops)
+
+    def record_exit(self, date: str, reason: str, net: float) -> DayState:
+        day = str(date).strip()
+        if not day:
+            raise ValueError("date must be non-empty")
+        if isinstance(net, bool) or not isinstance(net, (int, float)) or not math.isfinite(float(net)):
+            raise ValueError("net must be a finite number")
+        with self._lock:
+            states = self._load_all()
+            state = states.setdefault(day, DayState())
+            note_exit(state, str(reason), float(net))
+            self._save_all(states)
+            return DayState(realized_net=state.realized_net, consecutive_stops=state.consecutive_stops)

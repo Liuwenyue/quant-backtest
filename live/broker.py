@@ -121,20 +121,28 @@ class AlpacaLiveClient:
         json_body: dict | None = None,
     ):
         url = f"{base_url}{path}"
-        response = self._session.request(
-            method,
-            url,
-            headers=self._headers(),
-            params=params,
-            json=json_body,
-            timeout=self.timeout,
-        )
+        try:
+            response = self._session.request(
+                method,
+                url,
+                headers=self._headers(),
+                params=params,
+                json=json_body,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            detail = redact_secrets(str(exc), self.secret_values())
+            raise RuntimeError(f"Alpaca Live HTTP request failed on {method} {path}: {detail}") from exc
         if response.status_code >= 400:
             body = redact_secrets(response.text[:300], self.secret_values())
             raise RuntimeError(f"Alpaca Live API error {response.status_code} on {method} {path}: {body}")
         if response.status_code == 204 or not response.content:
             return None
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            body = redact_secrets(response.text[:300], self.secret_values())
+            raise RuntimeError(f"Alpaca Live API returned invalid JSON on {method} {path}: {body}") from exc
 
     def submit_order(
         self,
@@ -171,6 +179,7 @@ class AlpacaLiveClient:
             if (
                 limit_price is None
                 or isinstance(limit_price, bool)
+                or not isinstance(limit_price, (int, float))
                 or not math.isfinite(float(limit_price))
                 or float(limit_price) <= 0
             ):
@@ -178,8 +187,11 @@ class AlpacaLiveClient:
             payload["limit_price"] = str(float(limit_price))
         elif limit_price is not None:
             raise ValueError("limit_price is only valid for limit orders")
-        if client_order_id:
-            payload["client_order_id"] = str(client_order_id)
+        if client_order_id is not None:
+            cleaned_coid = str(client_order_id).strip()
+            if not cleaned_coid or not _ORDER_ID_RE.fullmatch(cleaned_coid):
+                raise ValueError("client_order_id must contain only letters, digits, '.', '_', or '-'")
+            payload["client_order_id"] = cleaned_coid
         data = self._request("POST", self.trading_url, "/v2/orders", json_body=payload)
         if not isinstance(data, dict):
             raise RuntimeError("unexpected response payload from POST /v2/orders")
@@ -256,6 +268,7 @@ class AlpacaLiveClient:
             "sort": "asc",
         }
         rows: list[dict] = []
+        seen_tokens: set[str] = set()
         while True:
             data = self._request("GET", self.data_url, "/v2/stocks/bars", params=params)
             if not isinstance(data, dict):
@@ -264,11 +277,18 @@ class AlpacaLiveClient:
             token = data.get("next_page_token")
             if not token:
                 break
+            token_str = str(token)
+            if token_str in seen_tokens:
+                raise RuntimeError(f"repeated next_page_token while fetching IEX bars for {sym}")
+            seen_tokens.add(token_str)
             params["page_token"] = token
         if not rows:
             raise ValueError(f"no IEX bars returned for {sym} between {start} and {end}")
         digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         df = pd.DataFrame(rows)
+        missing_cols = [col for col in ("t", "o", "h", "l", "c", "v") if col not in df.columns]
+        if missing_cols:
+            raise ValueError(f"IEX bar payload for {sym} missing required fields {missing_cols}")
         df["ts"] = pd.to_datetime(df["t"], utc=True)
         df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
         df = df[["ts", "open", "high", "low", "close", "volume"]].sort_values("ts").reset_index(drop=True)
