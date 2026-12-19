@@ -27,7 +27,7 @@ Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET
 
 ## Local Eastmoney files
 
-Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The collector writes `time_utc,open,close,high,low,volume`. Both session dates are inclusive.
+Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The collector writes `time_utc,open,close,high,low,volume`. Date filters include both endpoints and use US Eastern trading dates.
 
 ~~~bash
 .venv/bin/python -m engine.eastmoney NVDA --interval 5m --start 2026-11-20 --end 2026-12-17
@@ -35,11 +35,11 @@ Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The
 .venv/bin/python -m engine.eastmoney NVDA --interval 1d
 ~~~
 
-The Python loader `engine.data.load_eastmoney` maps intraday end stamps to NYSE bar opens, including DST and short sessions. Daily dates use the collector's UTC+8 midnight convention. The JSON report records the full file SHA-256 and the last selected close. Each run uses one symbol, interval and feed. The loader rejects unordered, duplicate and off-grid timestamps and invalid OHLCV. The engine checks for intraday gaps.
+The Python loader `engine.data.load_eastmoney` maps intraday end stamps to NYSE bar opens, including DST and short sessions. Daily dates use the collector's UTC+8 midnight convention. The JSON report records the full file SHA-256 and the closing timestamp of the last selected bar. Each run uses one symbol, interval and feed. The loader rejects unordered, duplicate and off-grid timestamps and invalid OHLCV. The engine checks for intraday gaps.
 
 The 15-minute lookback and maximum hold span 15, 3 or 1 bar on 1m, 5m or 15m data. Interpret each interval separately. ATR14 and volume SMA20 count bars, and coarse bars obscure intrabar ordering. The CLI reports coverage only for 60m and 1d, which exceed the strategy horizon. Commission is a fixed fraction of entry notional per side.
 
-Of 24 files through 2026-12-17, 18 passed whole-file loading. DRAM 1m and 5m and GLW daily had inconsistent OHLC, while DRAM 15m and 60m and GLW 15m had off-grid timestamps. Each valid 1m file covered one day. The table uses full 5m files, no blackout and 0.03% per side.
+Of the 24 files in the server snapshot through 2026-12-17, 18 passed whole-file loading. DRAM 1m and 5m and GLW daily had inconsistent OHLC, while DRAM 15m and 60m and GLW 15m had off-grid timestamps. Each of the four valid 1m files covered one day. The table sums simple net returns per trade over each full 5m file with no blackout and 0.03% commission per side.
 
 | Symbol | SHA-256 prefix | Sessions | Trades | Stop/gap sum | Close sum |
 |---|---|---:|---:|---:|---:|
@@ -107,13 +107,13 @@ The historical scripts listed in `HANDOVER.md` now live in `legacy/`. The early 
 
 `original/alpaca_validate.py` is the validator as imported. The updated `legacy/alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
 
-`engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. Only the bundled v3 snapshot matching the 56-trade and 38-trade books reports `verdict="reproduced_official_book"`; every other file reports `"new_sample"`.
+`engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. A replay reports `verdict="reproduced_official_book"` only if the file’s SHA-256 matches the bundled v3 snapshot and the replay reproduces both the 56-trade and 38-trade books. Every other file reports `"new_sample"`.
 
 ## Evaluation protocol and Alpaca Paper adapter
 
-- **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted 20-bar embargo (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
-- **Paper trading (`paper/`):** delegates signals directly to `engine.backtest` with locked parameters, refuses Yahoo or mixed tapes, rejects live hosts (only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex` are allowed), reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` strictly from the environment, and writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
-- **Gated live operations (`live/`):** separate from `paper/` and the workbench shell. Refuses every live order unless an explicit `LiveConfirmation` (`live=True`, typed symbol matching the order, bound side/qty, timezone-aware timestamp), a precommitted `PositionLimits` record (`max_shares` and `max_notional`, failing closed when absent), an unlatched persistent `KillSwitch` (`manual_halt` cancels open orders and blocks entries until a logged `clear_halt`), and complete single-tape IEX `signal_bar` metadata are all present. Automatic breakers stay off unless independently precommitted. Local redacted audit, signal-bar, and fill-reconciliation logs write under `live_logs/` (uncommitted) with `role="not official"`.
+- **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted embargo of at least 20 bars (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
+- **Paper trading (`paper/`):** delegates signals directly to the causal `engine.backtest` with locked parameters and never calls `engine.legacy`. It refuses Yahoo or mixed tapes and allows only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex`. It reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` only from the environment and exits before any HTTP request if either is missing. It writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
+- **Gated live operations (`live/`):** operates separately from the paper adapter and workbench shell. The live gate rejects workbench shell payloads and paper-trading checkboxes as confirmation. It refuses every live order unless an explicit `LiveConfirmation` (`live=True`, typed symbol matching the order, bound side/qty, timezone-aware timestamp), a `PositionLimits` record precommitted independently of the 19-session sample (`max_shares` and `max_notional`, failing closed when absent), an unlatched persistent `KillSwitch` (`manual_halt` cancels open orders and blocks entries until a logged `clear_halt`), and complete single-tape IEX `signal_bar` metadata are all present. Automatic breakers stay off unless independently precommitted. Local redacted audit, signal-bar, and fill-reconciliation logs write under `live_logs/` (uncommitted) with `role="not official"`.
 
 ```bash
 # Requires APCA_API_KEY_ID and APCA_API_SECRET_KEY; exits before any HTTP call when missing
