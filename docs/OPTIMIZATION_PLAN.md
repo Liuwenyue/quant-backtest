@@ -107,7 +107,7 @@ Summarized so a later PR does not rebuild it.
   7. Circuit-breaker switches in `engine.breaker`. `daily_loss_enabled` and `consecutive_stop_enabled` default to off. `daily_loss_limit` and `consecutive_stop_limit` stay unset. Turning a switch on without its limit raises. A limit does not turn its switch on. No limit is taken from this sample.
 - Vue 3 + Vite workbench in `web/` landed in PR #5. PR #8 and PR #9 wire it to stop, target, hold, threshold, and `cap_mode` (`same_session` versus `expanding`). Defaults keep the official books. Expanding-cap rows and corrected-engine rows stay labeled not official. One educational rerun may change only one of those fields. The page does not sweep them. `cap_multiple` is passed only at the locked default. The circuit breaker is not an argument on the page. `web/server/service.py` rejects breaker and borrow keys.
 - The trading route is a shell. Its confirmation sets a local "done" step, shows that the order was not sent, and does not ask for a key.
-- `alpaca_validate.py` reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment, exits before any request when either is missing, and requests `feed=iex` only. It does not place an order.
+- `legacy/alpaca_validate.py` reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment, exits before any request when either is missing, and requests `feed=iex` only. It does not place an order.
 
 The bundled v3 window is short: about 19 trading days, 2026-11-02 through 2026-11-27 (`NVDA_v3_clean_bars.csv`, 7,231 bars). 2026-11-26 is closed. Do not claim out-of-sample robustness on this window alone.
 
@@ -200,7 +200,7 @@ First milestone:
 - Verdict `reproduced_official_book` is allowed only when the sha256 is the bundled v3 file and the 56-trade and 38-trade sums still match. Every other file, including a file whose overlap differs in volume, is `new_sample`. A volume difference is recorded and is not a reason to retune in that same round.
 - Suggested report fields: `dataset_name`, `sha256`, `feed`, `symbol`, `sessions`, `first_ts`, `last_ts`, `engine`, `rules_locked`, `blackout`, `trades`, `sum_net_pct`, `overlap_close_mismatches`, `overlap_volume_mismatches`, `verdict`.
 
-A later download, if it is ever needed, is a separate change. It stays env-only, uses the IEX feed, and stays out of this documentation pull request and out of the first local-replay milestone. `alpaca_validate.py` is the existing pattern: missing key, no request. Do not extend that validator into an order client.
+A later download, if it is ever needed, is a separate change. It stays env-only, uses the IEX feed, and stays out of this documentation pull request and out of the first local-replay milestone. `legacy/alpaca_validate.py` is the existing pattern: missing key, no request. Do not extend that validator into an order client.
 
 ### Acceptance checks
 
@@ -408,7 +408,7 @@ The trading route is a shell. A second copy of the strategy in a broker script w
 
 ### Approach
 
-New module, suggested package `paper/`, which imports `engine` and does not modify it. Do not add order endpoints to `alpaca_validate.py`. That file remains a data validator.
+New module, suggested package `paper/`, which imports `engine` and does not modify it. Do not add order endpoints to `legacy/alpaca_validate.py`. That file remains a data validator.
 
 Signals:
 
@@ -419,7 +419,7 @@ Signals:
 
 Broker:
 
-- Alpaca Paper only. Trading host `https://paper-api.alpaca.markets`. Data host `https://data.alpaca.markets` with `feed=iex`, matching `alpaca_validate.py`. A live host is rejected in this slice, including a host passed as a parameter.
+- Alpaca Paper only. Trading host `https://paper-api.alpaca.markets`. Data host `https://data.alpaca.markets` with `feed=iex`, matching `legacy/alpaca_validate.py`. A live host is rejected in this slice, including a host passed as a parameter.
 - Read `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment at process start. If either is missing, exit before any HTTP request. Never accept a key in a request body, a Vue field, a query string, or a log line.
 - Operations: submit an order for a new causal signal, list positions, cancel an open order.
 - The current shell's confirm button stays a non-order until this slice replaces that path on purpose. When the UI is connected, it still has a confirmation step, it still has no key field, and a missing environment variable still means no request.

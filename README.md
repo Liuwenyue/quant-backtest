@@ -23,7 +23,7 @@ python3 -m venv .venv
 
 `pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's root directory, so imports such as `engine.backtest` resolve. Do not point it at the `engine` package folder.
 
-Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `legacy/alpaca_validate.py` exits before any request. Do not put keys in the repo.
 
 ## Local Eastmoney files
 
@@ -61,7 +61,7 @@ Those two numbers use a same-day full-session volume cap and stops checked on th
 
 ## What is not comparable
 
-- `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
+- `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `legacy/vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
 - The first expanded v2 print (−3.58%) and the polluted blackout print (−0.52%) were discarded in `HANDOVER.md` because Yahoo volume changed between downloads. Do not cite them.
 - Swapping only the volume cap inside the old close-stop loop, on `NVDA_v2_expanded_bars.csv`, is a comparison, not a new baseline and not a parameter search. Expanding median through the current bar prints **+2.25%** (55 trades, win rate about 54.5%). Prior-day median prints **+0.05%** (56 trades). No cap prints −1.26% (55 trades). Do not tune thresholds from these figures. The locked result remains +0.03%.
 - `AAOI_v2_trades.csv` sums to **−5.901%** (24 trades, win rate 33.3%). Replaying the same v2 rules on the only AAOI bars in the package, `AAOI_1m_bars.csv`, yields **−2.733%**: 21 trades match, 3 appear only in the replay, 3 appear only in the file, and 3 shared trades have a different net. There is no contemporaneous AAOI v2 bar file in the package, so −5.901% is not reproducible from the bundled bars. The rules are not retuned to force that number.
@@ -103,7 +103,9 @@ These checks do not move the locked baseline (v3 clean, no blackout, 56 trades, 
 
 `NVDA_v3_clean_bars.csv` is the Yahoo minute file the handover cleaned with the lookahead cap (7,231 bars, 2026-11-02 through 2026-11-27). Yahoo minute volume in that note changed on a re-download (2,455 of 7,231 volume values, 126 closes). Do not re-fetch Yahoo and treat the new file as the same sample. Do not tune thresholds on it.
 
-`original/alpaca_validate.py` is the validator as imported. The root `alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
+The historical scripts listed in `HANDOVER.md` now live in `legacy/`. The early minute backtests (`nvda_1m_backtest.py`, `nvda_1m_08_backtest.py`, `aaoi_1m_backtest.py`), `v2_backtest.py`, `v2_expanded.py`, `v3_news_blackout.py`, `v3_clean.py` and `vbt_nvda_v2.py` retain their original workspace paths. Some download fresh data or overwrite CSV files. Use `python -m engine.report` to reproduce the bundled results.
+
+`original/alpaca_validate.py` is the validator as imported. The updated `legacy/alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
 
 `engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. Only the bundled v3 snapshot matching the 56-trade and 38-trade books reports `verdict="reproduced_official_book"`; every other file reports `"new_sample"`.
 

@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import pytest
 
-import alpaca_validate
-from alpaca_validate import check
+from legacy import alpaca_validate
+from legacy.alpaca_validate import check
 
 
 def _day(n=30, volume=1_000, start_hour=14, start_minute=30):
