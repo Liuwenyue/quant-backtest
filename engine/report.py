@@ -15,7 +15,14 @@ from engine.data import (
     trade_summary,
 )
 from engine.diagnostics import cap_diagnostics
-from engine.evaluate import by_regime, chronological_split, describe_performance
+from engine.evaluate import (
+    FROZEN_V1,
+    by_regime,
+    chronological_split,
+    describe_performance,
+    format_walk_forward,
+    walk_forward,
+)
 from engine.lookahead import assert_no_lookahead, grid_positions, lookahead_report
 from engine.session import signal_end_for_day
 from engine.stress import stress_table
@@ -133,6 +140,7 @@ def _print_engine_checks(bars, corrected) -> None:
         f"std={_pct(overall['std'])} se={_pct(overall['se'])}. "
         "That is the spread of this sample's trades, not a forecast."
     )
+    print(format_walk_forward(walk_forward(bars, FROZEN_V1)))
     print(
         f"NYSE calendar is exchange_calendars {PINNED_EXCHANGE_CALENDARS}. "
         f"2026-11-26 session={is_session('2026-11-26')}. "

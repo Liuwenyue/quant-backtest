@@ -22,6 +22,7 @@ from engine.snapshot import assert_snapshot_identity
 
 LOOKBACK_BARS = max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW)
 MIN_EMBARGO = max(LOOKBACK_BARS, HOLD_BARS)
+CONFIRMATION_NOTE = "This window alone is not out-of-sample confirmation."
 
 
 @dataclass(frozen=True)
@@ -258,7 +259,30 @@ def walk_forward(bars: pd.DataFrame, record: EvaluationProtocol | None = None) -
         "protocol_id": record.protocol_id,
         "role": record.role,
         "confirmation": record.confirmation,
+        "confirmation_note": CONFIRMATION_NOTE,
         "sessions": len(ends),
         "status": status,
         "folds": folds,
     }
+
+
+def format_walk_forward(result: dict) -> str:
+    """Render a concise plain-text summary of a walk-forward protocol run."""
+    lines = [
+        f"Evaluation protocol {result['protocol_id']} ({result['role']}): "
+        f"sessions={result['sessions']}, folds={len(result['folds'])}, "
+        f"status={result['status']}, confirmation={result['confirmation']}.",
+        str(result.get("confirmation_note", CONFIRMATION_NOTE)),
+    ]
+    for idx, fold in enumerate(result["folds"], start=1):
+        train = fold["train"]
+        test = fold["test"]
+        lines.append(
+            f"  fold {idx} (embargo={fold['embargo_bars']} bars, "
+            f"excluded={','.join(fold['excluded_dates'])}): "
+            f"train {len(train['dates'])} sessions {train['overall']['trades']} trades "
+            f"{100.0 * train['trade_net_sum']:.4f}%, "
+            f"test {len(test['dates'])} sessions {test['overall']['trades']} trades "
+            f"{100.0 * test['trade_net_sum']:.4f}%"
+        )
+    return "\n".join(lines)

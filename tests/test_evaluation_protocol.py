@@ -1,13 +1,17 @@
 """Precommitted holdout boundaries for the corrected minute replay."""
 
+import ast
 from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from engine.backtest import run
 from engine.calendar import nyse
-from engine.evaluate import FROZEN_V1, purge_trades, walk_forward
+from engine.data import load_bars
+from engine.evaluate import CONFIRMATION_NOTE, FROZEN_V1, format_walk_forward, purge_trades, walk_forward
+from engine.report import main as report_main
 
 
 def test_purge_requires_the_record_even_for_an_empty_book():
@@ -113,3 +117,47 @@ def test_quiet_sessions_count_even_when_the_replay_has_no_trades():
     assert test["overall"]["trades"] == 0
     assert pd.isna(test["overall"]["expectancy"])
     assert test["trade_net_sum"] == 0.0
+
+
+def test_bundled_v3_walk_forward_reports_sessions_and_refuses_confirmation():
+    bars = load_bars()
+    result = walk_forward(bars, FROZEN_V1)
+    assert result["protocol_id"] == "frozen-rules-v1"
+    assert result["role"] == "evaluation protocol, not a PnL baseline"
+    assert result["confirmation"] is False
+    assert result["confirmation_note"] == CONFIRMATION_NOTE
+    assert result["sessions"] == 19
+    assert len(result["folds"]) == 1
+    fold = result["folds"][0]
+    assert fold["role"] == "evaluation protocol, not a PnL baseline"
+    assert fold["embargo_bars"] == 20
+    assert not (set(fold["train"]["dates"]) & set(fold["test"]["dates"]))
+    assert not (set(fold["excluded_dates"]) & set(fold["train"]["dates"]))
+    assert not (set(fold["excluded_dates"]) & set(fold["test"]["dates"]))
+    summary = format_walk_forward(result)
+    assert "sessions=19" in summary
+    assert "This window alone is not out-of-sample confirmation." in summary
+    assert "confirmation=False" in summary
+
+
+def test_evaluate_module_has_no_forbidden_imports():
+    source = Path("engine/evaluate.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    forbidden = {"mlfinlab", "vectorbt", "finrl", "stable_baselines3", "gym", "gymnasium", "ray"}
+    assert not (imported & forbidden)
+
+
+def test_report_includes_evaluation_protocol_and_keeps_locked_baseline(capsys):
+    report_main()
+    output = capsys.readouterr().out
+    assert "Locked baseline, v3 close-stop, no blackout: 56 trades, sum of stored net_pct 0.034" in output
+    assert "Locked baseline, v3 close-stop, handover blackout: 38 trades, sum of stored net_pct 0.369" in output
+    assert "evaluation protocol, not a PnL baseline" in output
+    assert "sessions=19" in output
+    assert "This window alone is not out-of-sample confirmation." in output
