@@ -18,7 +18,7 @@ const bars = ref([]);
 const blackout = ref("none");
 const warmup = ref(true);
 const fill = ref("stop");
-const costKey = ref("0.0003");
+const costKey = ref(null);
 const view = ref("diagnostic");
 const book = ref("corrected");
 const stop = ref(null);
@@ -299,7 +299,7 @@ const vwapCaption = computed(() => {
 });
 const showMom = computed(() => shown.value?.trades.some((row) => row.mom != null));
 const referenceFees = computed(() => reference.value?.fee_grid_stop || []);
-const closeReference = computed(() => reference.value?.fills.close.by_cost["0.0003"]);
+const closeReference = computed(() => reference.value?.fills.close.by_cost[reference.value.cost_per_side.toFixed(4)]);
 const slotOfficial = computed(() => {
   const target = lastRerun.value?.blackout === "handover" ? officialHandover.value : officialNone.value;
   return target ? shapeLegacy(target) : null;
@@ -352,7 +352,7 @@ const comparison = computed(() => {
       official: false,
       blackout: "none",
       fill: "close",
-      fee: 0.03,
+      fee: closeReference.value.cost_pct,
       trades: closeReference.value.trades,
       win: closeReference.value.win_rate,
       gross: closeReference.value.gross_pct,
@@ -367,6 +367,10 @@ const comparison = computed(() => {
 
 function blackoutDates(name) {
   return (workspace.value?.constants.blackouts[name] || []).join(", ") || "—";
+}
+
+function fillLabel(fill) {
+  return fill === "close_checked" ? t("reason.close_checked") : t(`controls.${fill}`);
 }
 
 function blackoutLabel(name) {
@@ -506,6 +510,7 @@ async function exportSummaryCsv() {
 onMounted(async () => {
   try {
     const [body, barBody] = await Promise.all([getJson("/api/workspace"), getJson("/api/bars")]);
+    costKey.value = body.diagnostic.cost_per_side.toFixed(4);
     workspace.value = body;
     bars.value = barBody.bars;
     current.value = body.diagnostic;
@@ -555,8 +560,8 @@ watch(shown, (value) => {
           </div>
         </div>
         <div class="choices" style="margin-top: 10px">
-          <button type="button" class="ghost" :class="{ on: view === 'official-none' }" @click="view = 'official-none'">{{ t("controls.show") }} · 56</button>
-          <button type="button" class="ghost" :class="{ on: view === 'official-handover' }" @click="view = 'official-handover'">{{ t("controls.show") }} · 38</button>
+          <button type="button" class="ghost" :class="{ on: view === 'official-none' }" @click="view = 'official-none'">{{ t("controls.show") }} · {{ officialNone.summary.trades }}</button>
+          <button type="button" class="ghost" :class="{ on: view === 'official-handover' }" @click="view = 'official-handover'">{{ t("controls.show") }} · {{ officialHandover.summary.trades }}</button>
         </div>
         <h3 class="section-gap">{{ t("rules.pairTitle") }}</h3>
         <p class="note">{{ t("rules.pairLocked") }} {{ t("rules.pairNote") }}</p>
@@ -592,7 +597,7 @@ watch(shown, (value) => {
           <h2>{{ t("diag.fees") }}</h2>
           <span class="badge no">{{ t("notOfficial") }}</span>
         </div>
-        <p class="note">{{ t("diag.feesLead") }} {{ t("diag.fees") }}: {{ t("controls.feeNote") }}</p>
+        <p class="note">{{ t("diag.feesLead", { count: reference.trade_count }) }} {{ t("controls.feeNote") }}</p>
         <div class="cards">
           <div v-for="row in referenceFees" :key="row.key" class="metric">
             <span>{{ Number(row.cost_pct).toFixed(2) }}%</span>
@@ -601,7 +606,7 @@ watch(shown, (value) => {
           </div>
         </div>
         <p v-if="closeReference" class="note">
-          {{ t("diag.closeAtFee") }}: <strong :class="tone(closeReference.net_pct)">{{ fmtPct(closeReference.net_pct, 4) }}</strong>
+          {{ t("diag.closeAtFee", { fee: closeReference.cost_pct.toFixed(2) }) }}: <strong :class="tone(closeReference.net_pct)">{{ fmtPct(closeReference.net_pct, 4) }}</strong>
           · {{ closeReference.trades }} {{ t("overview.trades") }}
         </p>
         <button type="button" class="ghost" :class="{ on: view === 'diagnostic' }" @click="view = 'diagnostic'">{{ t("controls.show") }}</button>
@@ -773,24 +778,26 @@ watch(shown, (value) => {
 
       <section class="card">
         <h2>{{ t("col.net") }}</h2>
-        <TradeTable :rows="shown.trades" :show-other="!shown.official" :show-mom="showMom" :official="shown.official" />
+        <TradeTable :rows="shown.trades" :show-other="shown.book === 'corrected'" :show-mom="showMom" :official="shown.official" />
       </section>
 
       <section class="card diagnostic">
         <h2>{{ t("diag.title") }}</h2>
         <p class="note">{{ t("diag.intro") }}</p>
-        <h3>{{ t("diag.fees") }}</h3>
-        <p class="note">{{ shown.official || shown.blackout !== "none" || view === "run" ? t("diag.thisRun") : t("diag.sameRun") }}</p>
-        <div v-if="shown.feeGrid" class="cards">
-          <div v-for="row in shown.feeGrid" :key="row.key" class="metric">
-            <span>{{ Number(row.cost_pct).toFixed(2) }}% · {{ shown.fill }}</span>
-            <strong :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</strong>
-            <em>{{ row.trades }} · {{ fmtWin(row.win_rate, row.wins, row.trades) }}</em>
+        <template v-if="shown.book === 'corrected'">
+          <h3>{{ t("diag.fees") }}</h3>
+          <p class="note">{{ view === "run" ? t("diag.thisRun") : t("diag.sameRun") }}</p>
+          <div class="cards">
+            <div v-for="row in shown.feeGrid" :key="row.key" class="metric">
+              <span>{{ Number(row.cost_pct).toFixed(2) }}% · {{ fillLabel(shown.fill) }}</span>
+              <strong :class="tone(row.net_pct_2dp)">{{ fmtPct(row.net_pct_2dp, 2) }}</strong>
+              <em>{{ row.trades }} · {{ fmtWin(row.win_rate, row.wins, row.trades) }}</em>
+            </div>
           </div>
-        </div>
-        <h3>{{ t("diag.stopClose") }}</h3>
-        <p class="note">{{ t("diag.stopCloseNote") }}</p>
-        <p v-if="activePayload?.shape === 'corrected'" class="note">{{ t("diag.differs") }}: {{ activePayload.exit_price_differs }} / {{ activePayload.trade_count }}</p>
+          <h3>{{ t("diag.stopClose") }}</h3>
+          <p class="note">{{ t("diag.stopCloseNote") }}</p>
+          <p class="note">{{ t("diag.differs") }}: {{ activePayload.exit_price_differs }} / {{ activePayload.trade_count }}</p>
+        </template>
         <h3>{{ t("rules.pairTitle") }}</h3>
         <p class="note">{{ t("rules.pairLocked") }} {{ t("rules.correctedNote") }}</p>
         <div class="table-wrap">
@@ -868,7 +875,7 @@ watch(shown, (value) => {
         </div>
         <div v-if="caps" class="cards">
           <div class="metric"><span>{{ t("diag.barsDiffer") }}</span><strong>{{ caps.cleaned_volume_differs }}</strong><em>/ {{ caps.bars }}</em></div>
-          <div class="metric"><span>{{ t("diag.storedMatch") }}</span><strong>{{ caps.full_day_matches_stored_volume ? t("diag.yes") : caps.stored_volume_mismatch_bars }}</strong></div>
+          <div class="metric"><span>{{ t("diag.storedMatch") }}</span><strong>{{ caps.full_day_matches_stored_volume ? t("diag.yes") : t("diag.mismatches", { count: caps.stored_volume_mismatch_bars }) }}</strong></div>
           <div class="metric"><span>{{ t("diag.rawAbove") }}</span><strong>{{ caps.raw_above_full_day }}</strong></div>
           <div class="metric"><span>{{ t("diag.morning") }}</span><strong>{{ caps.official_morning_signals }} / {{ caps.official_trades }}</strong></div>
           <div class="metric"><span>{{ t("sample.spikes") }}</span><strong>{{ caps.isolated_spikes }}</strong></div>
@@ -883,13 +890,13 @@ watch(shown, (value) => {
         <CapChart :series="capSeries" />
         <template v-if="activePayload?.regime">
           <h3>{{ t("diag.regime") }}</h3>
-          <p class="note">{{ t("diag.regimeNote") }}</p>
+          <p class="note">{{ t("diag.regimeNote") }} {{ t("diag.netBasis", { fee: levelPct(activePayload.cost_per_side) }) }}</p>
           <div class="table-wrap">
             <table>
               <thead><tr><th class="left">{{ t("diag.regime") }}</th><th>{{ t("overview.trades") }}</th><th>{{ t("overview.net") }}</th></tr></thead>
               <tbody>
                 <tr v-for="row in activePayload.regime" :key="row.regime">
-                  <td class="left">{{ row.regime }}</td>
+                  <td class="left">{{ t(`diag.regimes.${row.regime}`) }}</td>
                   <td>{{ row.trades }}</td>
                   <td :class="tone(row.net_pct)">{{ fmtPct(row.net_pct, 4) }}</td>
                 </tr>
@@ -934,8 +941,8 @@ watch(shown, (value) => {
                   {{ row.book }}
                   <span v-if="row.pinned"> · {{ t("compare.pinned") }}</span>
                 </td>
-                <td class="left">{{ row.blackout }}</td>
-                <td class="left">{{ row.fill }}</td>
+                <td class="left">{{ blackoutLabel(row.blackout) }}</td>
+                <td class="left">{{ fillLabel(row.fill) }}</td>
                 <td>{{ Number(row.fee).toFixed(2) }}%</td>
                 <td>{{ row.trades }}</td>
                 <td>{{ row.win == null ? "—" : (row.win * 100).toFixed(1) + "%" }}</td>

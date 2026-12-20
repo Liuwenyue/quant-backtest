@@ -8,7 +8,7 @@ themselves fail the rest of the file.
 Usage:
     export APCA_API_KEY_ID='...'
     export APCA_API_SECRET_KEY='...'
-    python3 alpaca_validate.py [--symbols NVDA,AAOI]
+    python3 legacy/alpaca_validate.py [--symbols NVDA,AAOI]
 
 Keys are read only from those environment variables. If either is unset,
 the script exits before any request. Nothing is hardcoded. Nothing in this
@@ -31,7 +31,7 @@ import pandas as pd
 import requests
 
 BASE = "https://data.alpaca.markets/v2/stocks/bars"
-OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 START = "2026-09-01"
 END = "2026-11-27"
 

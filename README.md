@@ -23,11 +23,11 @@ python3 -m venv .venv
 
 `pytest` locks the bundled CSV totals and the corrected engine. `python -m engine.report` prints the same figures. The test harness should set `QUANT_NEW_ENGINE_DIR` to this repository's root directory, so imports such as `engine.backtest` resolve. Do not point it at the `engine` package folder.
 
-Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `alpaca_validate.py` exits before any request. Do not put keys in the repo.
+Alpaca is not contacted unless you export `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`. If either variable is missing, `legacy/alpaca_validate.py` exits before any request. Do not put keys in the repo.
 
 ## Local Eastmoney files
 
-Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The collector writes `time_utc,open,close,high,low,volume`. Both session dates are inclusive.
+Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The collector writes `time_utc,open,close,high,low,volume`. Date filters include both endpoints and use US Eastern trading dates.
 
 ~~~bash
 .venv/bin/python -m engine.eastmoney NVDA --interval 5m --start 2026-11-20 --end 2026-12-17
@@ -35,11 +35,11 @@ Read `SYMBOL_INTERVAL.csv` under `~/quant-data/eastmoney/` or pass `--root`. The
 .venv/bin/python -m engine.eastmoney NVDA --interval 1d
 ~~~
 
-The Python loader `engine.data.load_eastmoney` maps intraday end stamps to NYSE bar opens, including DST and short sessions. Daily dates use the collector's UTC+8 midnight convention. The JSON report records the full file SHA-256 and the last selected close. Each run uses one symbol, interval and feed. The loader rejects unordered, duplicate and off-grid timestamps and invalid OHLCV. The engine checks for intraday gaps.
+The Python loader `engine.data.load_eastmoney` maps intraday end stamps to NYSE bar opens, including DST and short sessions. Daily dates use the collector's UTC+8 midnight convention. The JSON report records the full file SHA-256 and the closing timestamp of the last selected bar. Each run uses one symbol, interval and feed. The loader rejects unordered, duplicate and off-grid timestamps and invalid OHLCV. The engine checks for intraday gaps.
 
 The 15-minute lookback and maximum hold span 15, 3 or 1 bar on 1m, 5m or 15m data. Interpret each interval separately. ATR14 and volume SMA20 count bars, and coarse bars obscure intrabar ordering. The CLI reports coverage only for 60m and 1d, which exceed the strategy horizon. Commission is a fixed fraction of entry notional per side.
 
-Of 24 files through 2026-12-17, 18 passed whole-file loading. DRAM 1m and 5m and GLW daily had inconsistent OHLC, while DRAM 15m and 60m and GLW 15m had off-grid timestamps. Each valid 1m file covered one day. The table uses full 5m files, no blackout and 0.03% per side.
+Of the 24 files in the server snapshot through 2026-12-17, 18 passed whole-file loading. DRAM 1m and 5m and GLW daily had inconsistent OHLC, while DRAM 15m and 60m and GLW 15m had off-grid timestamps. Each of the four valid 1m files covered one day. The table sums simple net returns per trade over each full 5m file with no blackout and 0.03% commission per side.
 
 | Symbol | SHA-256 prefix | Sessions | Trades | Stop/gap sum | Close sum |
 |---|---|---:|---:|---:|---:|
@@ -61,7 +61,7 @@ Those two numbers use a same-day full-session volume cap and stops checked on th
 
 ## What is not comparable
 
-- `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
+- `NVDA_vbt_trades.csv` is the vectorbt prefilter (first three signals of the day, 32 trades, about +3.91%). That is a different rule. The +1.7% to +4.45% sweep in `legacy/vbt_nvda_v2.py` was run on that prefilter. It is not an optimization result. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders` instead.
 - The first expanded v2 print (−3.58%) and the polluted blackout print (−0.52%) were discarded in `HANDOVER.md` because Yahoo volume changed between downloads. Do not cite them.
 - Swapping only the volume cap inside the old close-stop loop, on `NVDA_v2_expanded_bars.csv`, is a comparison, not a new baseline and not a parameter search. Expanding median through the current bar prints **+2.25%** (55 trades, win rate about 54.5%). Prior-day median prints **+0.05%** (56 trades). No cap prints −1.26% (55 trades). Do not tune thresholds from these figures. The locked result remains +0.03%.
 - `AAOI_v2_trades.csv` sums to **−5.901%** (24 trades, win rate 33.3%). Replaying the same v2 rules on the only AAOI bars in the package, `AAOI_1m_bars.csv`, yields **−2.733%**: 21 trades match, 3 appear only in the replay, 3 appear only in the file, and 3 shared trades have a different net. There is no contemporaneous AAOI v2 bar file in the package, so −5.901% is not reproducible from the bundled bars. The rules are not retuned to force that number.
@@ -103,15 +103,17 @@ These checks do not move the locked baseline (v3 clean, no blackout, 56 trades, 
 
 `NVDA_v3_clean_bars.csv` is the Yahoo minute file the handover cleaned with the lookahead cap (7,231 bars, 2026-11-02 through 2026-11-27). Yahoo minute volume in that note changed on a re-download (2,455 of 7,231 volume values, 126 closes). Do not re-fetch Yahoo and treat the new file as the same sample. Do not tune thresholds on it.
 
-`original/alpaca_validate.py` is the validator as imported. The root `alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
+The historical scripts listed in `HANDOVER.md` now live in `legacy/`. The early minute backtests (`nvda_1m_backtest.py`, `nvda_1m_08_backtest.py`, `aaoi_1m_backtest.py`), `v2_backtest.py`, `v2_expanded.py`, `v3_news_blackout.py`, `v3_clean.py` and `vbt_nvda_v2.py` retain their original workspace paths. Some download fresh data or overwrite CSV files. Use `python -m engine.report` to reproduce the bundled results.
 
-`engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. Only the bundled v3 snapshot matching the 56-trade and 38-trade books reports `verdict="reproduced_official_book"`; every other file reports `"new_sample"`.
+`original/alpaca_validate.py` is the validator as imported. The updated `legacy/alpaca_validate.py` flags outliers against each day's median and a rolling median, uses a looser open-minute check, and lists bad bars instead of failing the whole file. It does not quote the discarded −3.58% run.
+
+`engine.data.DatasetSpec`, `load_dataset`, and `replay_dataset` load named local files without network IO, enforce unique increasing timestamps and snapshot identity, drop stored derived columns on non-bundled files, and replay the locked legacy rules without retuning. A replay reports `verdict="reproduced_official_book"` only if the file’s SHA-256 matches the bundled v3 snapshot and the replay reproduces both the 56-trade and 38-trade books. Every other file reports `"new_sample"`.
 
 ## Evaluation protocol and Alpaca Paper adapter
 
-- **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted 20-bar embargo (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
-- **Paper trading (`paper/`):** delegates signals directly to `engine.backtest` with locked parameters, refuses Yahoo or mixed tapes, rejects live hosts (only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex` are allowed), reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` strictly from the environment, and writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
-- **Gated live operations (`live/`):** separate from `paper/` and the workbench shell. Refuses every live order unless an explicit `LiveConfirmation` (`live=True`, typed symbol matching the order, bound side/qty, timezone-aware timestamp), a precommitted `PositionLimits` record (`max_shares` and `max_notional`, failing closed when absent), an unlatched persistent `KillSwitch` (`manual_halt` cancels open orders and blocks entries until a logged `clear_halt`), and complete single-tape IEX `signal_bar` metadata are all present. Automatic breakers stay off unless independently precommitted. Local redacted audit, signal-bar, and fill-reconciliation logs write under `live_logs/` (uncommitted) with `role="not official"`.
+- **Purged walk-forward (`engine.evaluate.walk_forward`):** runs `FROZEN_V1` with a precommitted embargo of at least 20 bars (`max(ATR_WINDOW, VOL_SMA_WINDOW, MOM_WINDOW, HOLD_BARS)`), purges crossing train/test labels, stops on a positive-train to negative-test reversal (`status="stop"`), and keeps `confirmation=False` on the 19-session sample.
+- **Paper trading (`paper/`):** delegates signals directly to the causal `engine.backtest` with locked parameters and never calls `engine.legacy`. It refuses Yahoo or mixed tapes and allows only `https://paper-api.alpaca.markets` and `https://data.alpaca.markets` with `feed=iex`. It reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` only from the environment and exits before any HTTP request if either is missing. It writes redacted local event and fill-reconciliation logs under `paper_logs/` (uncommitted). All paper records carry `role="not official"`.
+- **Gated live operations (`live/`):** operates separately from the paper adapter and workbench shell. The live gate rejects workbench shell payloads and paper-trading checkboxes as confirmation. It refuses every live order unless an explicit `LiveConfirmation` (`live=True`, typed symbol matching the order, bound side/qty, timezone-aware timestamp), a `PositionLimits` record precommitted independently of the 19-session sample (`max_shares` and `max_notional`, failing closed when absent), an unlatched persistent `KillSwitch` (`manual_halt` cancels open orders and blocks entries until a logged `clear_halt`), and complete single-tape IEX `signal_bar` metadata are all present. Automatic breakers stay off unless independently precommitted. Local redacted audit, signal-bar, and fill-reconciliation logs write under `live_logs/` (uncommitted) with `role="not official"`.
 
 ```bash
 # Requires APCA_API_KEY_ID and APCA_API_SECRET_KEY; exits before any HTTP call when missing

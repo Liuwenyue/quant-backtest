@@ -107,7 +107,7 @@ Yahoo 的全市场成交量和 Alpaca IEX 的成交量不是同一条磁带。`e
   7. `engine.breaker` 里的熔断开关。`daily_loss_enabled` 和 `consecutive_stop_enabled` 默认关闭。`daily_loss_limit` 和 `consecutive_stop_limit` 保持未设置。打开开关却不给阈值会报错。只填阈值不会把开关打开。阈值不从本样本里取。
 - `web/` 里的 Vue 3 + Vite 工作台在 PR #5 落地。PR #8 和 PR #9 把它接到止损、止盈、持有、阈值，以及 `cap_mode`（`same_session` 对 `expanding`）。默认值保持正式账本。扩张封顶的行和修正引擎的行保持“非正式”标记。一次教学重跑只能改这些字段中的一个。页面不做扫描。`cap_multiple` 只按锁定的默认值传入。熔断不是这个页面的参数。`web/server/service.py` 拒绝熔断和借券字段。
 - 交易路由是一个空壳。确认只把本地步骤设成“完成”，并显示订单没有发出，也不索取密钥。
-- `alpaca_validate.py` 从环境变量读取 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY`。缺任何一个，就在发出请求之前退出。它只请求 `feed=iex`。它不下单。
+- `legacy/alpaca_validate.py` 从环境变量读取 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY`。缺任何一个，就在发出请求之前退出。它只请求 `feed=iex`。它不下单。
 
 随包的 v3 窗口很短：大约 19 个交易日，2026-11-02 到 2026-11-27（`NVDA_v3_clean_bars.csv`，7,231 根）。2026-11-26 休市。不要仅凭这个窗口声称样本外稳健。
 
@@ -200,7 +200,7 @@ def load_dataset(spec: DatasetSpec) -> pd.DataFrame:
 - 只有 sha256 就是随包 v3 文件、并且 56 笔和 38 笔的合计仍然一致时，结论才可以是 `reproduced_official_book`。其他任何文件，包括重叠段成交量不同的文件，都是 `new_sample`。成交量不同要记下来，但不是在同一次改动里调参的理由。
 - 建议的报告字段：`dataset_name`、`sha256`、`feed`、`symbol`、`sessions`、`first_ts`、`last_ts`、`engine`、`rules_locked`、`blackout`、`trades`、`sum_net_pct`、`overlap_close_mismatches`、`overlap_volume_mismatches`、`verdict`。
 
-如果以后真的需要下载，那是另一次改动。它只走环境变量，只用 IEX，并且不属于这份文档拉取请求，也不属于第一个本地重放里程碑。`alpaca_validate.py` 就是现成的样子：没有密钥，就不发请求。不要把这个验证脚本扩展成下单客户端。
+如果以后真的需要下载，那是另一次改动。它只走环境变量，只用 IEX，并且不属于这份文档拉取请求，也不属于第一个本地重放里程碑。`legacy/alpaca_validate.py` 就是现成的样子：没有密钥，就不发请求。不要把这个验证脚本扩展成下单客户端。
 
 ### 验收
 
@@ -408,7 +408,7 @@ def load_dataset(spec: DatasetSpec) -> pd.DataFrame:
 
 ### 做法
 
-新模块，建议包名 `paper/`。它导入 `engine`，不修改 `engine`。不要给 `alpaca_validate.py` 增加下单端点。那个文件仍然只做数据验证。
+新模块，建议包名 `paper/`。它导入 `engine`，不修改 `engine`。不要给 `legacy/alpaca_validate.py` 增加下单端点。那个文件仍然只做数据验证。
 
 信号：
 
@@ -419,7 +419,7 @@ def load_dataset(spec: DatasetSpec) -> pd.DataFrame:
 
 券商：
 
-- 只用 Alpaca Paper。交易主机 `https://paper-api.alpaca.markets`。数据主机 `https://data.alpaca.markets`，`feed=iex`，和 `alpaca_validate.py` 一致。这一片拒绝实盘主机，包括作为参数传进来的实盘主机。
+- 只用 Alpaca Paper。交易主机 `https://paper-api.alpaca.markets`。数据主机 `https://data.alpaca.markets`，`feed=iex`，和 `legacy/alpaca_validate.py` 一致。这一片拒绝实盘主机，包括作为参数传进来的实盘主机。
 - 进程启动时从环境变量读取 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY`。缺任何一个，就在任何 HTTP 请求之前退出。不要在请求体、Vue 输入框、查询字符串或日志行里接受密钥。
 - 操作：为一条新的因果信号提交订单，列出持仓，撤销未完成订单。
 - 在这一片有意替换那条路径之前，当前空壳的确认按钮仍然不下单。界面接上之后，仍然有确认步骤，仍然没有密钥输入框，环境变量缺失时仍然不发请求。

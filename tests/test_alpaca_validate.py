@@ -7,8 +7,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import alpaca_validate
-from alpaca_validate import check
+from legacy import alpaca_validate
+from legacy.alpaca_validate import check
 from engine.data import DatasetSpec, load_dataset
 
 

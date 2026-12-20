@@ -23,7 +23,7 @@ python3 -m venv .venv
 
 `pytest` 锁住随包 CSV 的合计，也锁住修正后的引擎。`python -m engine.report` 打印同一组数字。验收脚本请把 `QUANT_NEW_ENGINE_DIR` 设为本仓库的根目录，以便 `engine.backtest` 这类导入能解析。不要指到 `engine` 包目录本身。
 
-没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
+没有同时设置环境变量 `APCA_API_KEY_ID` 和 `APCA_API_SECRET_KEY` 时，`legacy/alpaca_validate.py` 在发出任何请求之前退出。不要把密钥写进仓库。
 
 ## 本地东财数据
 
@@ -61,7 +61,7 @@ Python 入口为 `engine.data.load_eastmoney`。分时线按收盘时间记录�
 
 ## 哪些数字不能对照
 
-- `NVDA_vbt_trades.csv` 是 vectorbt 的预过滤版本（每天只留最先出现的 3 个信号，32 笔，大约 +3.91%）。那是另一条规则。`vbt_nvda_v2.py` 里 +1.7% 到 +4.45% 的扫描跑在这个预过滤上，不是参数优化的结果。`engine/orders.py` 改用 `Portfolio.from_orders`，把手写的 56 笔送进去。
+- `NVDA_vbt_trades.csv` 是 vectorbt 的预过滤版本（每天只留最先出现的 3 个信号，32 笔，大约 +3.91%）。那是另一条规则。`legacy/vbt_nvda_v2.py` 里 +1.7% 到 +4.45% 的扫描跑在这个预过滤上，不是参数优化的结果。`engine/orders.py` 改用 `Portfolio.from_orders`，把手写的 56 笔送进去。
 - 扩大窗口第一次打印的 −3.58%，以及被重新下载污染的黑名单 −0.52%，在 `HANDOVER.md` 里已经作废，因为 Yahoo 的成交量在两次下载之间变了。不要引用。
 - 只把旧的收盘止损循环里的成交量封顶换掉，在 `NVDA_v2_expanded_bars.csv` 上只是对照，不是新基准，也不是调参。截至当前棒的扩张中位数约为 **+2.25%**（55 笔，胜率约 54.5%）。前一日中位数约为 **+0.05%**（56 笔）。完全不封顶是 −1.26%（55 笔）。不要用这些数字去改阈值。被锁定的结果仍是 +0.03%。
 - `AAOI_v2_trades.csv` 合计是 **−5.901%**（24 笔，胜率 33.3%）。用包里唯一的 AAOI K 线 `AAOI_1m_bars.csv` 按同一套 v2 规则回放，得到 **−2.733%**：21 笔对得上，3 笔只在回放里，3 笔只在文件里，还有 3 笔主键相同但净收益不同。包里没有当时那份 AAOI v2 K 线，所以不能说 −5.901% 可以从现有 K 线复现。不会为了凑上这个数去改规则。
@@ -103,7 +103,9 @@ Python 入口为 `engine.data.load_eastmoney`。分时线按收盘时间记录�
 
 `NVDA_v3_clean_bars.csv` 是交接时用“全天中位数封顶”清洗过的 Yahoo 分钟线（7,231 根，2026-11-02 到 2026-11-27）。那份说明里，重新下载后 7,231 根里有 2,455 根成交量变了，126 根收盘价变了。不要再拉 Yahoo，把新文件当成同一样本。不要在这份数据上调阈值。
 
-`original/alpaca_validate.py` 是导入时的验证脚本。根目录的 `alpaca_validate.py` 用当天中位数和滚动中位数标异常，开盘分钟用更松的量检查，把坏 K 线列出来，而不是整份文件判失败。里面不再引用已经作废的 −3.58% 那次运行。
+`HANDOVER.md` 中的历史脚本现已归入 `legacy/`。早期分钟回测（`nvda_1m_backtest.py`、`nvda_1m_08_backtest.py`、`aaoi_1m_backtest.py`）、`v2_backtest.py`、`v2_expanded.py`、`v3_news_blackout.py`、`v3_clean.py` 和 `vbt_nvda_v2.py` 沿用当时的工作目录路径。部分脚本会重新下载数据或覆盖 CSV。复现随包结果请用 `python -m engine.report`。
+
+`original/alpaca_validate.py` 是导入时的验证脚本。更新后的 `legacy/alpaca_validate.py` 用当天中位数和滚动中位数标异常，开盘分钟用更松的量检查，把坏 K 线列出来，而不是整份文件判失败。里面不再引用已经作废的 −3.58% 那次运行。
 
 `engine.data.DatasetSpec`、`load_dataset` 与 `replay_dataset` 提供无网络 IO 的命名本地数据集加载与冻结规则重放：强制校验唯一递增时间戳和快照身份，非随包文件会自动丢弃已有派生列再重算特征；只有 sha256 与随包 v3 一致且复现 56 笔 / 38 笔账本时才标注 `verdict="reproduced_official_book"`，其余一律标为 `"new_sample"`。
 
