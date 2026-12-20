@@ -105,11 +105,19 @@ function reasonText(value) {
           <th
             v-for="header in headerGroup.headers"
             :key="header.id"
+            scope="col"
+            :aria-sort="header.column.getIsSorted() === 'asc' ? 'ascending' : header.column.getIsSorted() === 'desc' ? 'descending' : 'none'"
             :class="{ left: ['date', 'signalTime', 'side', 'reason'].includes(header.column.id) }"
-            @click="header.column.getToggleSortingHandler()?.($event)"
           >
-            <FlexRender :render="header.column.columnDef.header" :props="header.getContext()" />
-            {{ { asc: " ↑", desc: " ↓" }[header.column.getIsSorted()] || "" }}
+            <button
+              type="button"
+              class="sort-control"
+              :aria-label="t('table.sortBy', { column: header.column.columnDef.header() })"
+              @click="header.column.getToggleSortingHandler()?.($event)"
+            >
+              <FlexRender :render="header.column.columnDef.header" :props="header.getContext()" />
+              <span aria-hidden="true">{{ { asc: " ↑", desc: " ↓" }[header.column.getIsSorted()] || "" }}</span>
+            </button>
           </th>
         </tr>
       </thead>

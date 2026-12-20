@@ -102,6 +102,7 @@ export default {
     mom: "15-minute move",
     thresh: "Threshold",
   },
+  table: { sortBy: "Sort by {column}" },
   side: { long: "Long", short: "Short" },
   reason: {
     stop: "Stop",
