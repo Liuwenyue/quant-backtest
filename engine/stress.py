@@ -71,13 +71,20 @@ def stress_table(trades: pd.DataFrame, rates: tuple[float, ...] = COST_GRID) -> 
     records: list[dict] = []
     fills = (("stop", "exit_stop"), ("close", "exit_close"))
     empty = trades.empty
+    tiers = _tiers()
+    if not empty:
+        entries = [float(val) for val in trades["entry"].to_numpy(dtype=float)]
+        sides = [1 if val == "long" else -1 for val in trades["side"].tolist()]
+    else:
+        entries = []
+        sides = []
     for fill_name, exit_col in fills:
-        for label, kind, adverse in _tiers():
+        exits = [] if empty else [float(val) for val in trades[exit_col].to_numpy(dtype=float)]
+        for label, kind, adverse in tiers:
             grosses: list[float] = []
             if not empty:
-                for row in trades.itertuples(index=False):
-                    side = 1 if row.side == "long" else -1
-                    grosses.append(adverse_gross(float(row.entry), float(getattr(row, exit_col)), side, adverse))
+                for entry, exit_px, side in zip(entries, exits, sides):
+                    grosses.append(adverse_gross(entry, exit_px, side, adverse))
             for rate in rates:
                 total = float(sum(net_of_commission(gross, rate) for gross in grosses))
                 records.append(

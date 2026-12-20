@@ -90,7 +90,10 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
 
 def _column_gap(full: pd.DataFrame, trunc: pd.DataFrame, name: str) -> np.ndarray:
     left = full[name].to_numpy(dtype=float)[: len(trunc)]
-    right = trunc[name].to_numpy(dtype=float)
+    return _array_gap(left, trunc[name].to_numpy(dtype=float))
+
+
+def _array_gap(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     both_missing = np.isnan(left) & np.isnan(right)
     one_missing = np.isnan(left) ^ np.isnan(right)
     gap = np.abs(left - right)
@@ -116,6 +119,8 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
     full = add_features(df)
     ends_full = session_ends(full["date"], full["time"])
     full_signal = signal_array(full, ends_full)
+    all_columns = PRICE_COLUMNS + VOLUME_COLUMNS
+    full_arrays = {name: full[name].to_numpy(dtype=float) for name in all_columns}
     n = len(df)
     rows: list[dict] = []
     for cut in positions:
@@ -123,8 +128,7 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
             raise ValueError(f"cut {cut} is outside the frame of {n} bars")
         trunc = add_features(df.iloc[: cut + 1])
         ends_trunc = session_ends(trunc["date"], trunc["time"])
-        shared = set(trunc["date"].astype(str))
-        window_mismatch = int(any(ends_trunc[day] != ends_full[day] for day in shared))
+        window_mismatch = int(any(end != ends_full[day] for day, end in ends_trunc.items()))
         trunc_signal = signal_array(trunc, ends_trunc)
         signal_gap = full_signal[: len(trunc)] != trunc_signal
         last_pos = len(trunc) - 1
@@ -135,8 +139,9 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
             "interior_signal_mismatches": int(np.sum(signal_gap[:-1])) if last_pos else 0,
             "last_signal_mismatch": int(bool(signal_gap[-1])),
         }
-        for name in PRICE_COLUMNS + VOLUME_COLUMNS:
-            gap = _column_gap(full, trunc, name)
+        trunc_len = len(trunc)
+        for name in all_columns:
+            gap = _array_gap(full_arrays[name][:trunc_len], trunc[name].to_numpy(dtype=float))
             record[f"interior_{name}"] = _peak(gap, last=False)
             record[f"last_{name}"] = _peak(gap, last=True)
         rows.append(record)
