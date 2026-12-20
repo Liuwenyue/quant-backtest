@@ -24,6 +24,34 @@ def test_prior_day_cap_uses_expanding_until_a_previous_session_exists(monkeypatc
     assert caps["expanding"].loc[40] == 1000
 
 
+def test_cap_diagnostics_runs_each_variant_with_aligned_volume(monkeypatch):
+    bars = pd.DataFrame(
+        {
+            "date": ["2026-11-06"] * 3 + ["2026-11-09"] * 2,
+            "volume": [10, 10, 1000, 1000, 7],
+        },
+        index=[30, 31, 32, 40, 41],
+    )
+    seen = []
+
+    def capture(frame, volume):
+        seen.append((frame.index.copy(), volume.copy()))
+        return volume
+
+    monkeypatch.setattr(diagnostics, "old_loop_with_cap", capture)
+    result = diagnostics.cap_diagnostics(bars)
+
+    assert list(result) == ["fullday", "expanding", "uncapped", "prior_day"]
+    assert len(seen) == 4
+    for index, volume in seen:
+        assert index.equals(bars.index)
+        assert volume.index.equals(bars.index)
+    assert result["fullday"].tolist() == [10, 10, 50, 1000, 7]
+    assert result["expanding"].tolist() == [10, 10, 50, 1000, 7]
+    assert result["uncapped"].tolist() == [10, 10, 1000, 1000, 7]
+    assert result["prior_day"].tolist() == [10, 10, 50, 50, 7]
+
+
 def test_startup_counts_exclude_the_first_fully_warmed_bar():
     start = warmup.warmup_start_index()
     signals = [(start - 1, -1), (start, 1), (start + 1, -1)]

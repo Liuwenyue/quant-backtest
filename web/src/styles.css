@@ -177,7 +177,9 @@ select, input[type="text"], input[type="number"] {
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child, th.left, td.left { text-align: left; }
-th { color: var(--muted); font-weight: 600; cursor: pointer; }
+th { color: var(--muted); font-weight: 600; }
+.sort-control { background: transparent; color: inherit; border: 0; border-radius: 2px; padding: 0; font-weight: inherit; cursor: pointer; }
+.sort-control:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
 tr:hover td { background: #f6f3ec; }
 
 details { border-top: 1px solid var(--line); padding-top: 10px; }

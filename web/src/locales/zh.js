@@ -102,6 +102,7 @@ export default {
     mom: "15 分钟涨跌",
     thresh: "阈值",
   },
+  table: { sortBy: "按{column}排序" },
   side: { long: "多", short: "空" },
   reason: {
     stop: "止损",
