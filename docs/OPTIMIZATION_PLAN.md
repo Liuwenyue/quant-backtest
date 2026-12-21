@@ -82,7 +82,7 @@ Diagnostic only, from swapping the volume cap inside the old close-stop loop on 
 
 Do not tune thresholds from these figures.
 
-Corrected engine on the bundled v3 sample: causal expanding cap, isolated spike, and stop-or-gap fills together. 55 trades. About +3.1896% / +0.9896% / −4.5104% at 0.03% / 0.05% / 0.10% per side. Close-fill about +3.3243%. The corrected columns `net_stop` and `net_close` are fractional returns, so the published percent is `100 × sum`. That combined path is not the +2.25% cap-only diagnostic. The sign is not stable across the commission grid. That is a statement about costs. The README rounds the 0.03% / 0.05% / 0.10% stop-fill sums to about +3.19% / +0.99% / −4.51%. Those rounded figures and the four-decimal figures are the same result.
+Corrected engine on the bundled v3 sample: causal expanding cap, current-bar spike screening, and stop-or-gap fills together. 55 trades. About +3.1828% / +0.9828% / −4.5172% at 0.03% / 0.05% / 0.10% per side. Close-fill about +3.1217%. The corrected columns `net_stop` and `net_close` are fractional returns, so the published percent is `100 × sum`. That combined path is not the +2.25% cap-only diagnostic. The sign is not stable across the commission grid. That is a statement about costs. The README rounds the 0.03% / 0.05% / 0.10% stop-fill sums to about +3.18% / +0.98% / −4.52%. Those rounded figures and the four-decimal figures are the same result.
 
 `NVDA_vbt_trades.csv` is a different rule (vectorbt prefilter, about +3.91%). Do not cite it as comparable to this engine, and do not use it as an optimization target. `engine/orders.py` sends the handwritten 56 trades through `Portfolio.from_orders`. That is not a license to chase the prefilter.
 
@@ -96,9 +96,9 @@ Yahoo full-market volume and Alpaca IEX volume are different tapes. `engine.snap
 
 Summarized so a later PR does not rebuild it.
 
-- Causal engine and the bilingual root README landed in PR #1, with later documentation fixes. The corrected mechanics are causal volume, an isolated spike (2026-11-10 13:00), next-bar-open entries, stop-or-gap fills, and a close-fill column beside them.
+- Causal engine and the bilingual root README landed in PR #1, with later documentation fixes. The corrected mechanics are causal volume, a current-bar spike screen (2026-11-10 13:00), next-bar-open entries, stop-or-gap fills, and a close-fill column beside them.
 - Seven engine checks landed in PR #4. They do not move the locked baseline.
-  1. Lookahead residual on truncated series, including daily VWAP. The comparison is the one freqtrade's lookahead analysis makes. freqtrade is not imported. The only predeclared exception is an isolated-spike bar when the cut removes the confirming next close.
+  1. Lookahead residual on truncated series, including daily VWAP. The comparison is the one freqtrade's lookahead analysis makes. freqtrade is not imported. Every prefix must match exactly, including the spike bar.
   2. ATR(14) and volume-SMA(20) warmup. A bar can signal only after both windows are full.
   3. Snapshot hashing. Each loaded file is stamped with the sha256 of its bytes, the source tape, and the timestamp of its last bar. Mixed stamps are refused. Yahoo volume mixed with Alpaca IEX volume is refused.
   4. Regime and chronological-split reporting via `engine.evaluate.by_regime`, `chronological_split`, and `describe_performance`. One split is not confirmation. `trade_sum_minus_buy_and_hold` is not an excess return.
@@ -107,7 +107,7 @@ Summarized so a later PR does not rebuild it.
   7. Circuit-breaker switches in `engine.breaker`. `daily_loss_enabled` and `consecutive_stop_enabled` default to off. `daily_loss_limit` and `consecutive_stop_limit` stay unset. Turning a switch on without its limit raises. A limit does not turn its switch on. No limit is taken from this sample.
 - Vue 3 + Vite workbench in `web/` landed in PR #5. PR #8 and PR #9 wire it to stop, target, hold, threshold, and `cap_mode` (`same_session` versus `expanding`). Defaults keep the official books. Expanding-cap rows and corrected-engine rows stay labeled not official. One educational rerun may change only one of those fields. The page does not sweep them. `cap_multiple` is passed only at the locked default. The circuit breaker is not an argument on the page. `web/server/service.py` rejects breaker and borrow keys.
 - The trading route is a shell. Its confirmation sets a local "done" step, shows that the order was not sent, and does not ask for a key.
-- `alpaca_validate.py` reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment, exits before any request when either is missing, and requests `feed=iex` only. It does not place an order.
+- `legacy/alpaca_validate.py` reads `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment, exits before any request when either is missing, and requests `feed=iex` only. It does not place an order.
 
 The bundled v3 window is short: about 19 trading days, 2026-11-02 through 2026-11-27 (`NVDA_v3_clean_bars.csv`, 7,231 bars). 2026-11-26 is closed. Do not claim out-of-sample robustness on this window alone.
 
@@ -200,7 +200,7 @@ First milestone:
 - Verdict `reproduced_official_book` is allowed only when the sha256 is the bundled v3 file and the 56-trade and 38-trade sums still match. Every other file, including a file whose overlap differs in volume, is `new_sample`. A volume difference is recorded and is not a reason to retune in that same round.
 - Suggested report fields: `dataset_name`, `sha256`, `feed`, `symbol`, `sessions`, `first_ts`, `last_ts`, `engine`, `rules_locked`, `blackout`, `trades`, `sum_net_pct`, `overlap_close_mismatches`, `overlap_volume_mismatches`, `verdict`.
 
-A later download, if it is ever needed, is a separate change. It stays env-only, uses the IEX feed, and stays out of this documentation pull request and out of the first local-replay milestone. `alpaca_validate.py` is the existing pattern: missing key, no request. Do not extend that validator into an order client.
+A later download, if it is ever needed, is a separate change. It stays env-only, uses the IEX feed, and stays out of this documentation pull request and out of the first local-replay milestone. `legacy/alpaca_validate.py` is the existing pattern: missing key, no request. Do not extend that validator into an order client.
 
 ### Acceptance checks
 
@@ -362,9 +362,9 @@ Reproducible report. Keep the existing CSV export. Add a download that contains 
 - CSV of the trades, with the current filename rule (`OFFICIAL-` only when `_legacy_is_official` is true).
 - One-row CSV of the summary, including the official flag, the trade count, the published percent sum, the source column (`net_pct` for the legacy book, `net_stop` or `net_close` for the corrected book), and the snapshot sha256.
 
-Units in that summary: the official `net_pct` sum is already in percent points (+0.0340% is about `0.034`, displayed +0.03%). The corrected `net_stop` / `net_close` sums are fractions and are published as percents (+3.1896% is `100 × sum`). The JSON names the source column so a reader does not rescale twice.
+Units in that summary: the official `net_pct` sum is already in percent points (+0.0340% is about `0.034`, displayed +0.03%). The corrected `net_stop` / `net_close` sums are fractions and are published as percents (+3.1828% is `100 × sum`). The JSON names the source column so a reader does not rescale twice.
 
-`official: true` only for the locked legacy books in section 3. An expanding cap, a corrected-engine run, and a one-field educational rerun have `official: false` and a `NOT-OFFICIAL-` filename, even if the trade count is 56. The corrected fee grid, when the rules are untouched, stays the diagnostic 55-trade result: about +3.1896% / +0.9896% / −4.5104%, close-fill about +3.3243%.
+`official: true` only for the locked legacy books in section 3. An expanding cap, a corrected-engine run, and a one-field educational rerun have `official: false` and a `NOT-OFFICIAL-` filename, even if the trade count is 56. The corrected fee grid, when the rules are untouched, stays the diagnostic 55-trade result: about +3.1828% / +0.9828% / −4.5172%, close-fill about +3.1217%.
 
 Optional run history. Keep two slots on the client: the frozen official payload, and at most one educational rerun. Show them side by side. The rerun carries the not-official label. If the rerun changed no field, show one official book rather than a fake comparison. Do not sort by PnL. Do not persist orders. One rerun may change only one of stop, target, hold, threshold, or `cap_mode`. The server guard that rejects a multi-field change stays. `cap_multiple` stays at 5. Breaker keys stay in `REJECTED_KEYS`.
 
@@ -408,18 +408,18 @@ The trading route is a shell. A second copy of the strategy in a broker script w
 
 ### Approach
 
-New module, suggested package `paper/`, which imports `engine` and does not modify it. Do not add order endpoints to `alpaca_validate.py`. That file remains a data validator.
+New module, suggested package `paper/`, which imports `engine` and does not modify it. Do not add order endpoints to `legacy/alpaca_validate.py`. That file remains a data validator.
 
 Signals:
 
 - Call the causal engine path, `engine.backtest`, with locked `RuleParams` (the corrected-engine defaults: expanding cap, frozen stop, target, hold, threshold). Entry remains the next bar's open. Features come from bars that have already closed.
 - Do not reimplement momentum, the ATR floor, the VWAP side, the volume filter, the stop, the target, or the hold inside the broker module. Import them.
-- Do not send `engine.legacy` same-session-cap signals to the broker. That cap uses later bars in the session, so it is not a point-in-time order. Using the causal path for paper does not promote the corrected-engine sum (about +3.1896% at 0.03% per side, or the rest of that grid) to the official book. The log line says `not official`.
+- Do not send `engine.legacy` same-session-cap signals to the broker. That cap uses later bars in the session, so it is not a point-in-time order. Using the causal path for paper does not promote the corrected-engine sum (about +3.1828% at 0.03% per side, or the rest of that grid) to the official book. The log line says `not official`.
 - The log records which engine function was called and the locked parameter values.
 
 Broker:
 
-- Alpaca Paper only. Trading host `https://paper-api.alpaca.markets`. Data host `https://data.alpaca.markets` with `feed=iex`, matching `alpaca_validate.py`. A live host is rejected in this slice, including a host passed as a parameter.
+- Alpaca Paper only. Trading host `https://paper-api.alpaca.markets`. Data host `https://data.alpaca.markets` with `feed=iex`, matching `legacy/alpaca_validate.py`. A live host is rejected in this slice, including a host passed as a parameter.
 - Read `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` from the environment at process start. If either is missing, exit before any HTTP request. Never accept a key in a request body, a Vue field, a query string, or a log line.
 - Operations: submit an order for a new causal signal, list positions, cancel an open order.
 - The current shell's confirm button stays a non-order until this slice replaces that path on purpose. When the UI is connected, it still has a confirmation step, it still has no key field, and a missing environment variable still means no request.
@@ -506,7 +506,7 @@ The following are refused. A pull request that does them does not implement this
 
 - In-sample hyperopt, or any large parameter sweep, on the about-19-day Yahoo sample.
 - Changing the data source and the strategy in one pull request.
-- Promoting the expanding-median diagnostic (about +2.25%), the corrected-engine result (about +3.19%, which is the +3.1896% figure at 0.03% per side), or the vectorbt prefilter (about +3.91%) to the official book.
+- Promoting the expanding-median diagnostic (about +2.25%), the corrected-engine result (about +3.18%, which is the +3.1828% figure at 0.03% per side), or the vectorbt prefilter (about +3.91%) to the official book.
 - Inventing an AAOI borrow rate.
 - Inventing bars so the replay matches the AAOI v2 file (−5.90% / −5.901%).
 - FinRL, or any small-sample reinforcement-learning rule change.

@@ -6,12 +6,7 @@ the same bar in the full frame. freqtrade is not imported. Its helper is
 bound to a strategy class and a trading stack, and this backtest does not
 place orders.
 
-Residuals must be exactly 0 (``LOOKAHEAD_ATOL``). One exception is predeclared,
-not fitted: an isolated spike is confirmed by the next bar's close. When the
-cut falls on that bar, the confirming close is absent, so ATR, VWAP, momentum,
-and the signal on that bar may differ. The volume SMA and the causal volume
-do not use the next close, so their residual is still 0. Any other non-zero
-residual fails the check.
+Residuals must be exactly 0 (LOOKAHEAD_ATOL), including on suspect bars.
 """
 
 from __future__ import annotations
@@ -24,7 +19,7 @@ from engine.constants import LOOKAHEAD_ATOL, SIGNAL_START, VOLUME_MULTIPLE
 from engine.session import session_ends
 from engine.warmup import warmup_start_index
 
-PRICE_COLUMNS = ("atr", "vwap", "mom15")
+PRICE_COLUMNS = ("atr", "vwap", "mom15", "isolated_spike", "exec_high", "exec_low", "exec_close")
 VOLUME_COLUMNS = ("vol_sma20", "vol_causal")
 
 
@@ -65,9 +60,13 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
     out = np.zeros(n, dtype=int)
     if n == 0:
         return out
-    dates = frame["date"].astype(str).to_numpy()
+    dates = frame["date"].astype(str)
     times = frame["time"].astype(str).to_numpy()
-    window_end = np.array([ends.get(day, "00:00") for day in dates])
+    unique_ends = set(ends.values())
+    if len(unique_ends) == 1 and set(dates.unique()).issubset(ends):
+        window_end = next(iter(unique_ends))
+    else:
+        window_end = dates.map(ends).fillna("00:00").to_numpy()
     in_window = (times >= SIGNAL_START) & (times <= window_end)
     volume_column = "vol_signal" if "vol_signal" in frame.columns else "vol_causal"
     finite = np.ones(n, dtype=bool)
@@ -91,7 +90,10 @@ def signal_array(frame: pd.DataFrame, ends: dict[str, str], *, enforce_warmup: b
 
 def _column_gap(full: pd.DataFrame, trunc: pd.DataFrame, name: str) -> np.ndarray:
     left = full[name].to_numpy(dtype=float)[: len(trunc)]
-    right = trunc[name].to_numpy(dtype=float)
+    return _array_gap(left, trunc[name].to_numpy(dtype=float))
+
+
+def _array_gap(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     both_missing = np.isnan(left) & np.isnan(right)
     one_missing = np.isnan(left) ^ np.isnan(right)
     gap = np.abs(left - right)
@@ -117,6 +119,8 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
     full = add_features(df)
     ends_full = session_ends(full["date"], full["time"])
     full_signal = signal_array(full, ends_full)
+    all_columns = PRICE_COLUMNS + VOLUME_COLUMNS
+    full_arrays = {name: full[name].to_numpy(dtype=float) for name in all_columns}
     n = len(df)
     rows: list[dict] = []
     for cut in positions:
@@ -124,22 +128,20 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
             raise ValueError(f"cut {cut} is outside the frame of {n} bars")
         trunc = add_features(df.iloc[: cut + 1])
         ends_trunc = session_ends(trunc["date"], trunc["time"])
-        shared = set(trunc["date"].astype(str))
-        window_mismatch = int(any(ends_trunc[day] != ends_full[day] for day in shared))
+        window_mismatch = int(any(end != ends_full[day] for day, end in ends_trunc.items()))
         trunc_signal = signal_array(trunc, ends_trunc)
         signal_gap = full_signal[: len(trunc)] != trunc_signal
         last_pos = len(trunc) - 1
-        cutoff = bool(full["isolated_spike"].iloc[last_pos]) and not bool(trunc["isolated_spike"].iloc[last_pos])
         record = {
             "cut": int(cut),
             "rows_compared": int(len(trunc)),
-            "spike_cutoff": cutoff,
             "window_mismatch": window_mismatch,
             "interior_signal_mismatches": int(np.sum(signal_gap[:-1])) if last_pos else 0,
             "last_signal_mismatch": int(bool(signal_gap[-1])),
         }
-        for name in PRICE_COLUMNS + VOLUME_COLUMNS:
-            gap = _column_gap(full, trunc, name)
+        trunc_len = len(trunc)
+        for name in all_columns:
+            gap = _array_gap(full_arrays[name][:trunc_len], trunc[name].to_numpy(dtype=float))
             record[f"interior_{name}"] = _peak(gap, last=False)
             record[f"last_{name}"] = _peak(gap, last=True)
         rows.append(record)
@@ -147,7 +149,7 @@ def lookahead_report(df: pd.DataFrame, positions: list[int]) -> pd.DataFrame:
 
 
 def violations(report: pd.DataFrame, atol: float = LOOKAHEAD_ATOL) -> pd.DataFrame:
-    """Rows outside a zero residual, aside from the predeclared spike-cut exception."""
+    """Reject residuals anywhere in the prefix, including its final bar."""
     if report.empty:
         return report
     bad_labels = []
@@ -159,7 +161,7 @@ def violations(report: pd.DataFrame, atol: float = LOOKAHEAD_ATOL) -> pd.DataFra
         )
         volume_bad = any(row[f"last_{name}"] > atol for name in VOLUME_COLUMNS)
         price_bad = any(row[f"last_{name}"] > atol for name in PRICE_COLUMNS) or row["last_signal_mismatch"] > 0
-        if interior_bad or volume_bad or (price_bad and not bool(row["spike_cutoff"])):
+        if interior_bad or volume_bad or price_bad:
             bad_labels.append(label)
     return report.loc[bad_labels]
 

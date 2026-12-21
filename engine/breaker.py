@@ -21,6 +21,7 @@ These rules describe the switch. They do not choose the number.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -44,6 +45,8 @@ def resolve_breaker(breaker: CircuitBreaker | None) -> CircuitBreaker:
     An enabled switch with an unset limit raises. The limit is not filled in.
     """
     breaker = breaker if breaker is not None else CircuitBreaker()
+    if not isinstance(breaker.daily_loss_enabled, bool) or not isinstance(breaker.consecutive_stop_enabled, bool):
+        raise ValueError("circuit breaker switches must be booleans")
     if breaker.daily_loss_enabled and breaker.daily_loss_limit is None:
         raise ValueError(
             "daily-loss breaker is on but daily_loss_limit is unset; "
@@ -56,10 +59,14 @@ def resolve_breaker(breaker: CircuitBreaker | None) -> CircuitBreaker:
             "no precommitted threshold exists, so the breaker cannot turn on "
             "with a value taken from this sample"
         )
-    if breaker.daily_loss_limit is not None and breaker.daily_loss_limit <= 0:
-        raise ValueError("daily_loss_limit must be a positive fraction when it is set")
-    if breaker.consecutive_stop_limit is not None and breaker.consecutive_stop_limit < 1:
-        raise ValueError("consecutive_stop_limit must be a positive integer when it is set")
+    if breaker.daily_loss_limit is not None:
+        limit = breaker.daily_loss_limit
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(float(limit)) or float(limit) <= 0:
+            raise ValueError("daily_loss_limit must be a positive finite fraction when it is set")
+    if breaker.consecutive_stop_limit is not None:
+        streak = breaker.consecutive_stop_limit
+        if isinstance(streak, bool) or not isinstance(streak, int) or streak < 1:
+            raise ValueError("consecutive_stop_limit must be a positive integer when it is set")
     return breaker
 
 

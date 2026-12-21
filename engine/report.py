@@ -15,7 +15,14 @@ from engine.data import (
     trade_summary,
 )
 from engine.diagnostics import cap_diagnostics
-from engine.evaluate import by_regime, chronological_split, describe_performance
+from engine.evaluate import (
+    FROZEN_V1,
+    by_regime,
+    chronological_split,
+    describe_performance,
+    format_walk_forward,
+    walk_forward,
+)
 from engine.lookahead import assert_no_lookahead, grid_positions, lookahead_report
 from engine.session import signal_end_for_day
 from engine.stress import stress_table
@@ -76,7 +83,7 @@ def main() -> None:
     )
     corrected = run(bars)
     print(
-        "Corrected mechanics on this one sample (causal cap, isolated spike, "
+        "Corrected mechanics on this one sample (causal cap, current-bar spike screen, "
         "entry-bar high/low stops, early-close window) are not a replacement baseline: "
         f"{len(corrected)} trades, stop-fill sum {_pct(corrected['net_stop'].sum())}, "
         f"close-fill sum {_pct(corrected['net_close'].sum())} at 0.03% per side."
@@ -113,12 +120,7 @@ def _print_engine_checks(bars, corrected) -> None:
     positions = sorted(set(grid_positions(bars, stride=30)).union(int(i) for i in spike))
     look = lookahead_report(bars, positions)
     assert_no_lookahead(look)
-    cutoffs = int(look["spike_cutoff"].sum())
-    print(
-        f"Truncation check on {len(look)} cuts: residuals are inside the predeclared "
-        f"range (exact 0, except {cutoffs} isolated-spike cutoff cut(s) where the next "
-        "close is missing). This is not a new baseline."
-    )
+    print(f"Truncation check on {len(look)} cuts with exact zero residuals including suspect bars.")
     print("Startup window, with the ATR(14) and volume SMA(20) guard versus without it:")
     print(startup_comparison(bars).to_string(index=False))
     perf = describe_performance(bars, corrected)
@@ -138,6 +140,7 @@ def _print_engine_checks(bars, corrected) -> None:
         f"std={_pct(overall['std'])} se={_pct(overall['se'])}. "
         "That is the spread of this sample's trades, not a forecast."
     )
+    print(format_walk_forward(walk_forward(bars, FROZEN_V1)))
     print(
         f"NYSE calendar is exchange_calendars {PINNED_EXCHANGE_CALENDARS}. "
         f"2026-11-26 session={is_session('2026-11-26')}. "

@@ -56,6 +56,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self._cors()
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -63,11 +64,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, status: int, payload) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8")
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("invalid Content-Length")
         if length > 20_000:
             raise ValueError("body too large")
         raw = self.rfile.read(length) if length else b"{}"
@@ -124,8 +131,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, service.run_request(body))
                 return
             if parsed.path == "/api/export":
-                filename, text = service.export_csv(body)
-                self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8", filename)
+                filename, text, content_type = service.export_report(body)
+                self._send(200, text.encode("utf-8"), content_type, filename)
                 return
             self._json(404, {"error": "not found"})
         except ValueError as exc:

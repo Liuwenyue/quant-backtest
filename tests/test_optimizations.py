@@ -102,10 +102,10 @@ def test_readme_keeps_locked_wording():
     assert "engine` 包目录" in chinese
 
 
-def test_spike_cutoff_is_the_only_predeclared_nonzero():
+def test_even_a_spike_cutoff_requires_zero_residuals():
     assert LOOKAHEAD_ATOL == 0.0
-    allowed = pd.DataFrame([_zero_row(spike_cutoff=True, last_atr=1.0, last_signal_mismatch=1)])
-    assert violations(allowed).empty
+    spike_error = pd.DataFrame([_zero_row(spike_cutoff=True, last_atr=1.0, last_signal_mismatch=1)])
+    assert not violations(spike_error).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=False, last_atr=1.0)])).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=True, last_vol_sma20=1.0)])).empty
     assert not violations(pd.DataFrame([_zero_row(spike_cutoff=True, interior_vwap=1.0)])).empty
@@ -132,12 +132,24 @@ def test_vectorized_signal_matches_the_row_predicate():
     frame = add_features(bars)
     ends = session_ends(frame["date"], frame["time"])
     got = signal_array(frame, ends)
+    from engine.backtest import _signal_codes
+
+    fast_codes = _signal_codes(frame, ends)
+    assert (fast_codes == got).all()
     positions = set(range(0, len(frame), 17)).union(range(40))
     spike = frame.index[(frame["date"] == "2026-11-10") & (frame["time"] == "13:00")][0]
     positions.update(range(int(spike) - 2, int(spike) + 3))
     for i in sorted(positions):
         row = frame.iloc[i]
         assert got[i] == entry_signal(row, ends[str(row["date"])], position=i)
+
+    # Partial session-end maps must still default missing dates to 00:00.
+    partial_ends = {"2026-11-02": "15:30"}
+    partial_arr = signal_array(frame, partial_ends)
+    partial_codes = _signal_codes(frame, partial_ends)
+    assert (partial_arr == partial_codes).all()
+    non_first_day = frame["date"].astype(str).to_numpy() != "2026-11-02"
+    assert (partial_arr[non_first_day] == 0).all()
 
 
 def test_truncated_indicators_match_on_a_short_frame_and_on_the_sample():
@@ -149,11 +161,10 @@ def test_truncated_indicators_match_on_a_short_frame_and_on_the_sample():
     positions = sorted(set(positions).union(range(80)))
     report = lookahead_report(bars, positions)
     assert_no_lookahead(report)
-    # The known spike bar is in the grid, so the exception is actually visited.
-    assert bool(report["spike_cutoff"].any())
-    spike_rows = report[report["spike_cutoff"]]
-    assert (spike_rows["last_vol_sma20"] == 0).all()
-    assert (spike_rows["last_vol_causal"] == 0).all()
+    spike = bars.index[(bars["date"] == "2026-11-10") & (bars["time"] == "13:00")][0]
+    spike_rows = report[report["cut"] == spike]
+    assert len(spike_rows) == 1
+    assert (spike_rows.filter(regex="^last_") == 0).all().all()
 
 
 def test_warmup_guard_blocks_the_startup_window_and_leaves_this_sample_unchanged():
@@ -177,7 +188,7 @@ def test_warmup_guard_blocks_the_startup_window_and_leaves_this_sample_unchanged
     assert list(with_guard["signal_time"]) == list(without["signal_time"])
     assert (with_guard["signal_idx"] >= warmup_start_index()).all()
     assert len(with_guard) == 55
-    assert round(100 * with_guard["net_stop"].sum(), 4) == 3.1896
+    assert round(100 * with_guard["net_stop"].sum(), 4) == 3.1828
 
 
 def test_mixed_snapshots_and_mixed_tapes_fail_closed():
@@ -326,3 +337,30 @@ def test_circuit_breakers_default_off_and_an_explicit_threshold_works():
     base = run(bars)
     assert list(run(bars, breaker=CircuitBreaker())["signal_time"]) == list(base["signal_time"])
     assert list(run(bars, breaker=armed_but_off)["signal_time"]) == list(base["signal_time"])
+
+
+def test_breaker_and_stress_reject_invalid_bounds_and_types():
+    for bad_breaker in (
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=float("nan")),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=float("inf")),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=True),
+        CircuitBreaker(daily_loss_enabled=True, daily_loss_limit=0.0),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=True),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=1.5),
+        CircuitBreaker(consecutive_stop_enabled=True, consecutive_stop_limit=0),
+        CircuitBreaker(daily_loss_enabled=1, daily_loss_limit=0.01),
+    ):
+        with pytest.raises(ValueError):
+            resolve_breaker(bad_breaker)
+
+    for bad_call in (
+        lambda: adverse_gross(100.0, 101.0, 1, -0.01),
+        lambda: adverse_gross(100.0, 101.0, 1, float("nan")),
+        lambda: adverse_gross(100.0, 101.0, 1, True),
+        lambda: adverse_gross(100.0, 101.0, 0, 0.01),
+        lambda: adverse_gross(100.0, 101.0, True, 0.01),
+        lambda: adverse_gross(0.0, 101.0, 1, 0.01),
+        lambda: stress_table(pd.DataFrame(), rates=(-0.001,)),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()

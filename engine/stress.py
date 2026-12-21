@@ -8,20 +8,29 @@ promote one tier.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 from engine.constants import COST_GRID, STRESS_SPREADS, STRESS_TICKS, TICK_SIZE
-from engine.costs import net_of_commission
+from engine.costs import net_of_commission, validate_commission
 
 ROLE = "stress diagnostic, not a baseline"
 
 
+def _non_negative_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return float(value)
+
+
 def adverse_dollars(kind: str, amount: float) -> float:
     """Dollars applied against the position on the entry and again on the exit."""
+    clean = _non_negative_finite("amount", amount)
     if kind == "tick":
-        return float(amount) * TICK_SIZE
+        return clean * TICK_SIZE
     if kind == "spread":
-        return float(amount) / 2.0
+        return clean / 2.0
     raise ValueError(f"unknown stress kind {kind!r}")
 
 
@@ -31,8 +40,15 @@ def adverse_gross(entry: float, exit_px: float, side: int, adverse: float) -> fl
     ``side`` is +1 for a long and -1 for a short. ``adverse`` is dollars.
     Zero adverse leaves the unstressed return unchanged.
     """
-    entry_adj = entry + side * adverse
-    exit_adj = exit_px - side * adverse
+    if isinstance(side, bool) or side not in (-1, 1):
+        raise ValueError("side must be +1 (long) or -1 (short)")
+    if isinstance(entry, bool) or not isinstance(entry, (int, float)) or not math.isfinite(float(entry)) or float(entry) <= 0:
+        raise ValueError("entry must be a positive finite price")
+    if isinstance(exit_px, bool) or not isinstance(exit_px, (int, float)) or not math.isfinite(float(exit_px)) or float(exit_px) <= 0:
+        raise ValueError("exit_px must be a positive finite price")
+    move = _non_negative_finite("adverse", adverse)
+    entry_adj = float(entry) + side * move
+    exit_adj = float(exit_px) - side * move
     if entry_adj <= 0 or exit_adj <= 0:
         raise ValueError("stress moved a fill through zero")
     return side * (exit_adj / entry_adj - 1.0)
@@ -50,16 +66,25 @@ def _tiers() -> list[tuple[str, str, float]]:
 
 def stress_table(trades: pd.DataFrame, rates: tuple[float, ...] = COST_GRID) -> pd.DataFrame:
     """Stop-fill and close-fill nets at every predeclared tier and commission."""
+    for rate in rates:
+        validate_commission(rate)
     records: list[dict] = []
     fills = (("stop", "exit_stop"), ("close", "exit_close"))
     empty = trades.empty
+    tiers = _tiers()
+    if not empty:
+        entries = [float(val) for val in trades["entry"].to_numpy(dtype=float)]
+        sides = [1 if val == "long" else -1 for val in trades["side"].tolist()]
+    else:
+        entries = []
+        sides = []
     for fill_name, exit_col in fills:
-        for label, kind, adverse in _tiers():
+        exits = [] if empty else [float(val) for val in trades[exit_col].to_numpy(dtype=float)]
+        for label, kind, adverse in tiers:
             grosses: list[float] = []
             if not empty:
-                for row in trades.itertuples(index=False):
-                    side = 1 if row.side == "long" else -1
-                    grosses.append(adverse_gross(float(row.entry), float(getattr(row, exit_col)), side, adverse))
+                for entry, exit_px, side in zip(entries, exits, sides):
+                    grosses.append(adverse_gross(entry, exit_px, side, adverse))
             for rate in rates:
                 total = float(sum(net_of_commission(gross, rate) for gross in grosses))
                 records.append(

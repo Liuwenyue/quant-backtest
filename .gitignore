@@ -22,3 +22,5 @@ alpaca_*_1m_bars.csv
 
 .pytest_cache/
 results/
+paper_logs/
+live_logs/

@@ -124,7 +124,7 @@ def test_explicit_locked_values_match_the_no_argument_path():
         assert list(got["net_stop"]) == list(corrected["net_stop"])
         assert list(got["net_close"]) == list(corrected["net_close"])
     assert len(corrected) == 55
-    assert round(100 * corrected["net_stop"].sum(), 4) == 3.1896
+    assert round(100 * corrected["net_stop"].sum(), 4) == 3.1828
 
 
 def test_two_cap_modes_rerun_the_same_bars_without_causal_lookahead():

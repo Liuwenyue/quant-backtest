@@ -47,8 +47,12 @@ def session_ends(dates, times=None) -> dict[str, str]:
     A holiday maps to 00:00, which lets no bar through.
     """
     del times
+    if hasattr(dates, "unique"):
+        unique_days = (str(value) for value in dates.unique())
+    else:
+        unique_days = dict.fromkeys(str(value) for value in dates)
     out: dict[str, str] = {}
-    for day in dict.fromkeys(str(value) for value in dates):
+    for day in unique_days:
         end = signal_end_for_day(day)
         out[day] = end if end is not None else "00:00"
     return out

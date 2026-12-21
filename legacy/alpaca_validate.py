@@ -8,7 +8,7 @@ themselves fail the rest of the file.
 Usage:
     export APCA_API_KEY_ID='...'
     export APCA_API_SECRET_KEY='...'
-    python3 alpaca_validate.py [--symbols NVDA,AAOI]
+    python3 legacy/alpaca_validate.py [--symbols NVDA,AAOI]
 
 Keys are read only from those environment variables. If either is unset,
 the script exits before any request. Nothing is hardcoded. Nothing in this
@@ -22,14 +22,16 @@ against that day's median and a rolling median, not one median for the
 whole file.
 """
 import argparse
+from datetime import datetime
 import os
+import re
 import sys
 
 import pandas as pd
 import requests
 
 BASE = "https://data.alpaca.markets/v2/stocks/bars"
-OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 START = "2026-09-01"
 END = "2026-11-27"
 
@@ -41,13 +43,37 @@ REGULAR_ROLL_MULTIPLE = 10.0
 ROLL_WINDOW = 20
 JUMP = 0.05
 ISOLATED_FAIL_FRACTION = 0.05
+_SYMBOL_RE = re.compile(r"[A-Z0-9][A-Z0-9.-]*")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_REQUIRED_BAR_KEYS = ("t", "o", "h", "l", "c", "v")
+
+
+def _validate_symbol(symbol: str) -> str:
+    cleaned = str(symbol).strip().upper()
+    if not cleaned or not _SYMBOL_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid symbol {symbol!r}")
+    return cleaned
+
+
+def _validate_date_range(start: str, end: str) -> None:
+    if not _DATE_RE.fullmatch(str(start)) or not _DATE_RE.fullmatch(str(end)):
+        raise ValueError("start and end must be YYYY-MM-DD dates")
+    try:
+        start_dt = datetime.strptime(str(start), "%Y-%m-%d").date()
+        end_dt = datetime.strptime(str(end), "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError("start and end must be valid calendar YYYY-MM-DD dates") from exc
+    if start_dt > end_dt:
+        raise ValueError("start date must not be after end date")
 
 
 def fetch_rest(symbol, key, secret, start, end):
     """Paginated REST fetch. No order endpoints are called."""
+    sym = _validate_symbol(symbol)
+    _validate_date_range(start, end)
     headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
     params = {
-        "symbols": symbol,
+        "symbols": sym,
         "timeframe": "1Min",
         "start": f"{start}T00:00:00Z",
         "end": f"{end}T23:59:59Z",
@@ -56,6 +82,7 @@ def fetch_rest(symbol, key, secret, start, end):
         "sort": "asc",
     }
     rows = []
+    seen_tokens = set()
     while True:
         r = requests.get(BASE, headers=headers, params=params, timeout=30)
         if r.status_code == 401:
@@ -64,22 +91,35 @@ def fetch_rest(symbol, key, secret, start, end):
             sys.exit("403: this key cannot read the IEX feed.")
         r.raise_for_status()
         data = r.json()
-        rows.extend(data.get("bars", {}).get(symbol, []))
+        rows.extend(data.get("bars", {}).get(sym, []))
         token = data.get("next_page_token")
         if not token:
             break
+        token_str = str(token)
+        if token_str in seen_tokens:
+            raise RuntimeError(f"repeated next_page_token while fetching IEX bars for {sym}")
+        seen_tokens.add(token_str)
         params["page_token"] = token
     df = pd.DataFrame(rows)
     if df.empty:
         return df
+    missing = [col for col in _REQUIRED_BAR_KEYS if col not in df.columns]
+    if missing:
+        raise ValueError(f"IEX bar payload for {sym} missing required fields {missing}")
     df["ts"] = pd.to_datetime(df["t"], utc=True)
     df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+    df = df.sort_values("ts").reset_index(drop=True)
+    et = df["ts"].dt.tz_convert("America/New_York")
+    df["et"] = et
+    df["date"] = et.dt.strftime("%Y-%m-%d")
+    df["time"] = et.dt.strftime("%H:%M")
     df["feed"] = "iex"
-    return df[["ts", "open", "high", "low", "close", "volume", "feed"]].sort_values("ts")
+    return df[["ts", "open", "high", "low", "close", "volume", "et", "date", "time", "feed"]]
 
 
 def _prepare(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
+    out["ts"] = pd.to_datetime(out["ts"], utc=True)
     out["et"] = out["ts"].dt.tz_convert("America/New_York")
     out["date"] = out["et"].dt.date.astype(str)
     out["time"] = out["et"].dt.strftime("%H:%M")
@@ -169,8 +209,15 @@ def main(argv=None):
             "No request was sent. Export a Paper key pair if you want a data check. "
             "Do not paste keys into chat or commit them."
         )
+    try:
+        _validate_date_range(args.start, args.end)
+        symbols = [_validate_symbol(s) for s in args.symbols.split(",") if s.strip()]
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if not symbols:
+        sys.exit("At least one valid symbol is required.")
     verdicts = []
-    for sym in [s.strip().upper() for s in args.symbols.split(",") if s.strip()]:
+    for sym in symbols:
         df = fetch_rest(sym, key, secret, args.start, args.end)
         out = os.path.join(OUT_DIR, f"alpaca_{sym}_1m_bars.csv")
         df.to_csv(out, index=False)

@@ -11,6 +11,7 @@ stored. ``cap_mode="same_session"`` is the official full-session median.
 
 from __future__ import annotations
 
+import math
 import numpy as np
 import pandas as pd
 
@@ -118,6 +119,8 @@ def run_close_stops(
     New arguments are optional. The no-argument call replays the frame's
     stored columns with the locked stop, take-profit, and hold.
     """
+    if "interval" in df and not df["interval"].eq("1m").all():
+        raise ValueError("legacy replay requires 1m bars")
     chosen = resolve_rules(
         rules,
         stop=stop,
@@ -132,37 +135,53 @@ def run_close_stops(
     blackout = blackout or set()
     trades: list[dict] = []
     done: dict[str, int] = {}
+    dates = frame["date"].astype(str).to_numpy()
+    times = frame["time"].astype(str).to_numpy()
+    opens = frame["open"].to_numpy(dtype=float)
+    closes = frame["close"].to_numpy(dtype=float)
+    volumes = frame["volume"].to_numpy(dtype=float)
+    mom15 = frame["mom15"].to_numpy(dtype=float)
+    thresh = frame["thresh"].to_numpy(dtype=float)
+    vwap = frame["vwap"].to_numpy(dtype=float)
+    vol_sma20 = frame["vol_sma20"].to_numpy(dtype=float)
+    n_bars = len(frame)
     i = 20
-    last = len(frame) - chosen.hold - 1
+    last = n_bars - chosen.hold - 1
     while i < last:
-        row = frame.iloc[i]
-        day = str(row["date"])
+        day = str(dates[i])
         if day in blackout or done.get(day, 0) >= MAX_COMPLETED_TRADES_PER_DAY:
             i += 1
             continue
-        if not ("10:00" <= str(row["time"]) <= "15:30"):
+        bar_time = str(times[i])
+        if not ("10:00" <= bar_time <= "15:30"):
             i += 1
             continue
-        if pd.isna(row["mom15"]) or pd.isna(row["thresh"]) or pd.isna(row["vol_sma20"]):
+        mom_val = mom15[i]
+        thresh_val = thresh[i]
+        sma_val = vol_sma20[i]
+        if math.isnan(mom_val) or math.isnan(thresh_val) or math.isnan(sma_val):
             i += 1
             continue
         side = 0
-        if row["mom15"] > row["thresh"] and row["close"] > row["vwap"] and row["volume"] > VOLUME_MULTIPLE * row["vol_sma20"]:
+        close_val = closes[i]
+        vwap_val = vwap[i]
+        vol_val = volumes[i]
+        if mom_val > thresh_val and close_val > vwap_val and vol_val > VOLUME_MULTIPLE * sma_val:
             side = 1
-        elif row["mom15"] < -row["thresh"] and row["close"] < row["vwap"] and row["volume"] > VOLUME_MULTIPLE * row["vol_sma20"]:
+        elif mom_val < -thresh_val and close_val < vwap_val and vol_val > VOLUME_MULTIPLE * sma_val:
             side = -1
         if side == 0:
             i += 1
             continue
         entry_idx = i + 1
-        entry = float(frame.iloc[entry_idx]["open"])
+        entry = float(opens[entry_idx])
         exit_idx = None
         exit_px = None
         reason = "time"
         for j in range(entry_idx + 1, entry_idx + chosen.hold + 1):
-            if j >= len(frame) or str(frame.iloc[j]["date"]) != day:
+            if j >= n_bars or str(dates[j]) != day:
                 break
-            close = float(frame.iloc[j]["close"])
+            close = float(closes[j])
             ret = side * (close / entry - 1.0)
             if ret <= -chosen.stop:
                 exit_idx, exit_px, reason = j, close, "stop"
@@ -179,7 +198,7 @@ def run_close_stops(
         trades.append(
             {
                 "date": day,
-                "signal_time": str(row["time"]),
+                "signal_time": bar_time,
                 "side": "long" if side == 1 else "short",
                 "entry_idx": entry_idx,
                 "exit_idx": exit_idx,

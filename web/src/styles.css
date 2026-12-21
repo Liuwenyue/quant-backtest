@@ -177,7 +177,9 @@ select, input[type="text"], input[type="number"] {
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child, th.left, td.left { text-align: left; }
-th { color: var(--muted); font-weight: 600; cursor: pointer; }
+th { color: var(--muted); font-weight: 600; }
+.sort-control { background: transparent; color: inherit; border: 0; border-radius: 2px; padding: 0; font-weight: inherit; cursor: pointer; }
+.sort-control:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
 tr:hover td { background: #f6f3ec; }
 
 details { border-top: 1px solid var(--line); padding-top: 10px; }
@@ -202,6 +204,45 @@ summary { cursor: pointer; font-weight: 600; }
 .shell-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
 .check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
 
+.slot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.slot-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px 14px;
+  background: #fff;
+}
+.slot-card.official { border-top: 3px solid var(--green); }
+.slot-card.diagnostic { border-top: 3px solid var(--amber); }
+.slot-metric { margin: 6px 0; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.slot-metric span { font-size: 13px; font-weight: 400; color: var(--muted); }
+
+.trade-cards { display: none; }
+.trade-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: #fff;
+}
+.trade-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.trade-dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.trade-dl div { display: flex; justify-content: space-between; gap: 6px; border-bottom: 1px dotted var(--line); padding-bottom: 3px; }
+.trade-dl dt { color: var(--muted); }
+.trade-dl dd { margin: 0; font-weight: 500; text-align: right; }
+
 @media (max-width: 720px) {
   h1 { font-size: 26px; }
   .page { width: min(100% - 20px, 1180px); }
@@ -209,4 +250,12 @@ summary { cursor: pointer; font-weight: 600; }
   .top { padding: 16px 14px 14px; }
   .card { padding: 14px 12px; }
   .chart { height: 320px; }
+}
+
+@media (max-width: 560px) {
+  .rule-grid { grid-template-columns: 1fr; }
+  .toolbar { flex-direction: column; align-items: stretch; }
+  .trade-cards { display: grid; gap: 10px; }
+  .trade-dl { grid-template-columns: 1fr; }
+  .trade-table-desktop { margin-top: 12px; }
 }

@@ -9,20 +9,33 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from engine.costs import validate_commission
+
 
 def order_arrays(df: pd.DataFrame, trades: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    size = np.zeros(len(df), dtype=float)
+    n = len(df)
+    size = np.zeros(n, dtype=float)
     price = df["close"].to_numpy(dtype=float).copy()
     for row in trades.itertuples(index=False):
-        sign = 1.0 if row.side == "long" else -1.0
-        size[int(row.entry_idx)] += sign
-        price[int(row.entry_idx)] = float(row.entry_raw)
-        size[int(row.exit_idx)] += -sign
-        price[int(row.exit_idx)] = float(row.exit_raw)
+        if row.side == "long":
+            sign = 1.0
+        elif row.side == "short":
+            sign = -1.0
+        else:
+            raise ValueError(f"unknown trade side {row.side!r}")
+        entry_idx = int(row.entry_idx)
+        exit_idx = int(row.exit_idx)
+        if not (0 <= entry_idx < n) or not (0 <= exit_idx < n):
+            raise IndexError(f"trade bar indices ({entry_idx}, {exit_idx}) out of range for {n} bars")
+        size[entry_idx] += sign
+        price[entry_idx] = float(row.entry_raw)
+        size[exit_idx] += -sign
+        price[exit_idx] = float(row.exit_raw)
     return size, price
 
 
 def portfolio_from_handwritten(df: pd.DataFrame, trades: pd.DataFrame, fees: float = 0.0):
+    validate_commission(fees)
     import vectorbt as vbt
 
     close = pd.Series(df["close"].to_numpy(dtype=float), index=pd.to_datetime(df["ts"], utc=True))

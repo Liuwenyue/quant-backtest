@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
 import sys
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import app
 import service
 from engine.constants import CAP_MULTIPLE, HOLD_BARS, STOP, TARGET, THRESH_FLOOR
 from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
@@ -15,6 +19,156 @@ from engine.params import CAP_EXPANDING, CAP_MODES, CAP_SAME_SESSION
 
 def fail(message: str) -> None:
     raise SystemExit(message)
+
+
+def _http_request(port: int, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=req_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, dict(response.getheaders()), raw
+    finally:
+        conn.close()
+
+
+def check_http() -> None:
+    class QuietHandler(app.Handler):
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, raw = _http_request(port, "GET", "/api/health")
+        if status != 200 or json.loads(raw) != {"ok": True, "yahoo": False, "orders": False}:
+            fail(f"health {status} {raw}")
+        if headers.get("X-Content-Type-Options") != "nosniff":
+            fail(f"missing nosniff header {headers}")
+
+        status, _, raw = _http_request(port, "GET", "/api/archive/aaoi-v2")
+        aaoi = json.loads(raw)
+        if status != 200 or aaoi["unreproducible"] is not True or aaoi["bars"] is not None:
+            fail(f"http aaoi {status}")
+
+        status, _, raw = _http_request(
+            port,
+            "POST",
+            "/api/run",
+            json.dumps({"book": "legacy", "blackout": "none"}).encode("utf-8"),
+        )
+        official = json.loads(raw)
+        if status != 200 or official["official"] is not True or official["summary"]["trades"] != 56:
+            fail(f"http official run {status} {official.get('summary')}")
+
+        for label, payload in (
+            ("two params", json.dumps({"stop": STOP * 2, "target": TARGET * 2}).encode("utf-8")),
+            ("breaker", json.dumps({"breaker": True}).encode("utf-8")),
+            ("borrow", json.dumps({"borrow_annual": 0.01}).encode("utf-8")),
+            ("invalid json", b"{bad json"),
+            ("non-object json", b"[1, 2, 3]"),
+        ):
+            status, _, _ = _http_request(port, "POST", "/api/run", payload)
+            if status != 400:
+                fail(f"http {label} expected 400 got {status}")
+
+        status, headers, raw = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "official", "blackout": "handover", "format": "json"}).encode("utf-8"),
+        )
+        exported = json.loads(raw)
+        disposition = headers.get("Content-Disposition", "")
+        if status != 200 or "OFFICIAL-legacy-handover-report.json" not in disposition:
+            fail(f"http official json export {status} {disposition}")
+        if exported["official"] is not True or exported["trade_count"] != 38 or exported["summary"]["published_sum_pct"] != 0.369:
+            fail(f"http official json body {exported.get('summary')}")
+
+        status, headers, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "blackout": "none", "format": "summary_csv"}).encode("utf-8"),
+        )
+        disposition = headers.get("Content-Disposition", "")
+        if status != 200 or "NOT-OFFICIAL-corrected-expanding-none-summary.csv" not in disposition:
+            fail(f"http corrected summary export {status} {disposition}")
+
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "daily_loss_limit": 0.02, "format": "json"}).encode("utf-8"),
+        )
+        if status != 400:
+            fail(f"http rejected export key expected 400 got {status}")
+
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            "/api/export",
+            json.dumps({"kind": "corrected", "format": "csv", "layout": "unknown"}).encode("utf-8"),
+        )
+        if status != 400:
+            fail(f"http invalid layout expected 400 got {status}")
+
+        for book in ("corrected", "legacy"):
+            status, _, raw = _http_request(
+                port,
+                "POST",
+                "/api/run",
+                json.dumps({"book": book, "blackout": "none", "threshold": 0.5}).encode("utf-8"),
+            )
+            zero_run = json.loads(raw)
+            if status != 200 or zero_run["official"] is not False or zero_run["trades"] != []:
+                fail(f"http zero-trade {book} run {status}")
+            for fmt in ("csv", "json", "summary_csv"):
+                status, headers, raw = _http_request(
+                    port,
+                    "POST",
+                    "/api/export",
+                    json.dumps({"kind": book, "blackout": "none", "threshold": 0.5, "format": fmt}).encode("utf-8"),
+                )
+                disposition = headers.get("Content-Disposition", "")
+                if status != 200 or "NOT-OFFICIAL-" not in disposition:
+                    fail(f"http zero-trade export {book} {fmt} {status} {disposition}")
+                if fmt == "json":
+                    body = json.loads(raw)
+                    if body["official"] is not False or body["trade_count"] != 0 or body["trades"] != []:
+                        fail(f"http zero-trade json {book} {body.get('trade_count')}")
+                elif not raw.decode("utf-8").strip():
+                    fail(f"http zero-trade csv empty header {book} {fmt}")
+
+        status, headers, _ = _http_request(
+            port,
+            "OPTIONS",
+            "/api/run",
+            headers={"Origin": "http://127.0.0.1:5173"},
+        )
+        if status != 204 or headers.get("Access-Control-Allow-Origin") != "http://127.0.0.1:5173":
+            fail(f"http allowed origin cors {status} {headers}")
+
+        status, headers, _ = _http_request(
+            port,
+            "OPTIONS",
+            "/api/run",
+            headers={"Origin": "https://evil.example"},
+        )
+        if status != 204 or "Access-Control-Allow-Origin" in headers:
+            fail(f"http disallowed origin cors {status} {headers}")
+
+        status, _, _ = _http_request(port, "GET", "/api/does-not-exist")
+        if status != 404:
+            fail(f"http unknown api expected 404 got {status}")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def main() -> None:
@@ -35,7 +189,7 @@ def main() -> None:
     if diagnostic["official"] is not False or diagnostic["trade_count"] != 55:
         fail("diagnostic flags")
     grid = {row["cost_pct"]: row for row in diagnostic["fee_grid_stop"]}
-    expected = {0.03: 3.19, 0.05: 0.99, 0.10: -4.51}
+    expected = {0.03: 3.18, 0.05: 0.98, 0.10: -4.52}
     for cost, net in expected.items():
         row = grid[cost]
         if row["net_pct_2dp"] != net or row["trades"] != 55:
@@ -43,12 +197,12 @@ def main() -> None:
         if row["engine_grid_pct"] != row["net_pct"]:
             fail(f"commission_grid diverged {row}")
     wins = [diagnostic["fills"]["stop"]["by_cost"][key]["wins"] for key in ("0.0003", "0.0005", "0.0010")]
-    if wins != [29, 27, 24]:
+    if wins != [27, 24, 22]:
         fail(f"fee win counts changed unexpectedly {wins}")
     close = diagnostic["fills"]["close"]["by_cost"]["0.0003"]
-    if close["net_pct"] != 3.3243 or close["trades"] != 55:
+    if close["net_pct"] != 3.1217 or close["trades"] != 55:
         fail(f"close fill {close}")
-    if diagnostic["exit_price_differs"] != 38:
+    if diagnostic["exit_price_differs"] != 35:
         fail(f"exit differs {diagnostic['exit_price_differs']}")
 
     caps = workspace["caps"]
@@ -94,7 +248,7 @@ def main() -> None:
     cold = service.run_payload("none", False)
     if cold["official"] or cold["enforce_warmup"] or cold["trade_count"] != 55:
         fail(f"warmup off {cold['trade_count']} {cold['enforce_warmup']}")
-    if cold["fee_grid_stop"][0]["net_pct_2dp"] != 3.19:
+    if cold["fee_grid_stop"][0]["net_pct_2dp"] != 3.18:
         fail("warmup off moved the locked diagnostic sum")
 
     nvda_v1 = service.archive_detail("nvda-v1")
@@ -188,7 +342,7 @@ def main() -> None:
     corrected_pair = modes_of(diagnostic["cap_rerun"])
     if corrected_pair["expanding"]["official"] is not False or corrected_pair["expanding"]["trades"] != 55:
         fail(f"corrected expanding {corrected_pair['expanding']}")
-    if corrected_pair["expanding"]["net_pct_2dp"] != 3.19:
+    if corrected_pair["expanding"]["net_pct_2dp"] != 3.18:
         fail(f"corrected expanding net {corrected_pair['expanding']}")
     same_corrected = corrected_pair["same_session"]
     if same_corrected["official"] is not False or same_corrected["role"] != "diagnostic":
@@ -259,6 +413,9 @@ def main() -> None:
         ("prior_day", {"cap_mode": "prior_day"}),
         ("borrow", {"borrow_annual": 0.01}),
         ("breaker", {"breaker": {"daily_loss": 0.01}}),
+        ("circuit_breaker", {"circuit_breaker": True}),
+        ("daily_loss_limit", {"daily_loss_limit": 0.02}),
+        ("consecutive_stop_limit", {"consecutive_stop_limit": 2}),
         ("cap sweep", {"cap_multiple": 1}),
         ("bad stop", {"stop": 0}),
         ("bad hold", {"hold": 0}),
@@ -273,6 +430,68 @@ def main() -> None:
     if not capped["rules"]["locked"] or capped["trade_count"] != 55:
         fail("engine-default cap_multiple was treated as a sweep")
 
+    off_json_name, off_json_text, off_json_ct = service.export_report(
+        {"kind": "official", "blackout": "none", "format": "json"}
+    )
+    if not off_json_name.startswith("OFFICIAL-") or not off_json_name.endswith(".json") or "json" not in off_json_ct:
+        fail(f"official json export {off_json_name} {off_json_ct}")
+    off_report = json.loads(off_json_text)
+    if off_report["official"] is not True or off_report["trade_count"] != 56 or len(off_report["trades"]) != 56:
+        fail(f"official none json {off_report['official']} {off_report['trade_count']}")
+    if off_report["summary"]["published_sum_pct"] != 0.034 or off_report["summary"]["source_column"] != "net_pct":
+        fail(f"official none json summary {off_report['summary']}")
+    if off_report["borrow_annual"] != 0 or off_report["feed"] != "yahoo" or not off_report["snapshot_sha256"]:
+        fail(f"official none json identity {off_report['snapshot_sha256']}")
+
+    ho_name, ho_text, _ = service.export_report({"kind": "official", "blackout": "handover", "format": "json"})
+    ho_report = json.loads(ho_text)
+    if not ho_name.startswith("OFFICIAL-") or ho_report["official"] is not True or ho_report["trade_count"] != 38:
+        fail(f"official handover json {ho_name} {ho_report['trade_count']}")
+    if ho_report["summary"]["published_sum_pct"] != 0.369:
+        fail(f"official handover json sum {ho_report['summary']}")
+
+    corr_name, corr_text, _ = service.export_report({"kind": "corrected", "blackout": "none", "format": "json"})
+    corr_report = json.loads(corr_text)
+    if not corr_name.startswith("NOT-OFFICIAL-") or corr_report["official"] is not False:
+        fail(f"corrected json flagged official {corr_name}")
+    if corr_report["summary"]["source_column"] != "net_stop" or corr_report["summary"]["published_sum_pct"] != 3.1828:
+        fail(f"corrected json summary {corr_report['summary']}")
+    if corr_report["summary"]["close_published_sum_pct"] != 3.1217:
+        fail(f"corrected json close summary {corr_report['summary']}")
+    corr_grid = {row["cost_pct"]: row["net_pct"] for row in corr_report["summary"]["fee_grid_stop"]}
+    if corr_grid != {0.03: 3.1828, 0.05: 0.9828, 0.10: -4.5172}:
+        fail(f"corrected json fee grid {corr_grid}")
+
+    exp_name, exp_text, _ = service.export_report(
+        {"kind": "legacy", "blackout": "none", "cap_mode": CAP_EXPANDING, "format": "summary_csv"}
+    )
+    if not exp_name.startswith("NOT-OFFICIAL-") or not exp_name.endswith("-summary.csv"):
+        fail(f"expanding summary csv {exp_name}")
+    exp_lines = exp_text.strip().splitlines()
+    if len(exp_lines) != 2 or "snapshot_sha256" not in exp_lines[0] or not exp_lines[1].startswith("False,"):
+        fail(f"expanding summary csv content {exp_lines}")
+
+    for bad_export in (
+        {"kind": "corrected", "daily_loss_limit": 0.02, "format": "json"},
+        {"kind": "corrected", "breaker": True, "format": "json"},
+        {"kind": "corrected", "borrow_annual": 0.01, "format": "json"},
+        {"kind": "corrected", "format": "csv", "layout": "bad"},
+    ):
+        try:
+            service.export_report(bad_export)
+        except ValueError:
+            continue
+        fail(f"rejected export key accepted {bad_export}")
+
+    # Dynamic rerun cache stays bounded by _RERUN_CACHE_MAX.
+    for step in range(service._RERUN_CACHE_MAX + 5):
+        service._rerun_cache_set(f"synthetic-test-{step}", step)
+    if len(service._RERUN_CACHE) > service._RERUN_CACHE_MAX:
+        fail(f"rerun cache exceeded cap {len(service._RERUN_CACHE)}")
+    for step in range(service._RERUN_CACHE_MAX + 5):
+        service._RERUN_CACHE.pop(f"synthetic-test-{step}", None)
+
+    check_http()
     print("adapter check ok")
     print(
         f"official {none['summary']['trades']} @ {none['summary']['net_pct_2dp']} "

@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from engine.backtest import add_features
+from engine.fills import walk_exit
 from engine.clean import causal_expanding_cap, flag_revert_spikes, prepare_prices, same_day_median_cap
 from engine.data import BARS_V3, ROOT, TRADES_NO_BLACKOUT, load_bars
 
@@ -49,12 +51,20 @@ def test_spike_on_2026_11_10_is_isolated_and_not_the_next_bar():
     flags = flag_revert_spikes(bars)
     hit = bars.loc[flags, ["date", "time", "close"]]
     assert list(zip(hit["date"], hit["time"])) == [("2026-11-10", "13:00")]
-    prepared = prepare_prices(bars)
-    row = prepared[(prepared["date"] == "2026-11-10") & (prepared["time"] == "13:00")].iloc[0]
-    prev = prepared[(prepared["date"] == "2026-11-10") & (prepared["time"] == "12:59")].iloc[0]
-    assert row["close"] > 178
-    assert row["exec_close"] == prev["close"]
-    assert abs(row["exec_close"] - row["close"]) / row["close"] > 0.05
+    # Slice retains nonzero index labels. A different following open changes
+    # the retrospective audit but cannot change features or a standing stop.
+    day = bars[bars["date"] == "2026-11-10"].copy()
+    prefix = day[day["time"] <= "13:00"]
+    day.loc[day["time"] == "13:01", "open"] = 178.0
+    assert not flag_revert_spikes(day).any()
+    for sample in (prefix, day):
+        featured = add_features(sample)
+        row = featured.iloc[len(prefix) - 1]
+        assert row["isolated_spike"]
+        assert row["typ"] == row["open"]
+        assert row["exec_close"] == row["close"] > 178
+        idx, _, reason = walk_exit(featured, len(prefix) - 1, -1, "2026-11-10", "stop")
+        assert (idx, reason) == (len(prefix) - 1, "stop")
 
 
 def test_mixed_feeds_are_refused():
