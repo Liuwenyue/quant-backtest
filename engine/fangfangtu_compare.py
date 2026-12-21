@@ -12,6 +12,7 @@ from engine import fangfangtu_context as background
 from engine import fangfangtu_exits
 from engine.calendar import nyse
 from engine.fangfangtu import DEFAULT_SYMBOLS
+from engine.fangfangtu_batch import stage
 from engine.fangfangtu_expand import (
     HISTORY_SHA,
     NY,
@@ -25,17 +26,16 @@ from engine.fangfangtu_expand import (
 )
 from engine.fangfangtu_holdout import PANELS, load_holdout
 from engine.fangfangtu_patterns import VERSIONS, replay
-from engine.fangfangtu_timing import TIMED
+from engine.fangfangtu_registry import SUITES, suite
+from engine.fangfangtu_schema import ORDERS, TRADES, as_table, screens
 from engine.fangfangtu_timing import replay as timed_replay
-from engine.fangfangtu_v10 import V10
-from engine.fangfangtu_v11 import VERSIONS as V11
-from engine.fangfangtu_v12 import VERSIONS as V12
 
 
 def evaluate(
     frames,
     calendar,
     *,
+    low_trades=None,
     journal=None,
     decisions=None,
     exits=False,
@@ -46,15 +46,19 @@ def evaluate(
 ):
     quality = quality or adaptive
     multi = multi or quality
-    versions = TIMED if journal is not None else VERSIONS
-    if decisions is not None:
-        if journal is None:
-            raise ValueError("context mode requires a journal")
-        versions = fangfangtu_exits.EXITS if exits else background.CONTEXT
-        if dynamic:
-            versions = fangfangtu_exits.DYNAMIC
-        if multi:
-            versions = V12 if adaptive else V11 if quality else V10
+    if decisions is not None and journal is None:
+        raise ValueError("context mode requires a journal")
+    versions = SUITES[
+        suite(
+            timed=journal is not None,
+            context=decisions is not None,
+            exits=exits,
+            dynamic=dynamic,
+            multi=multi,
+            quality=quality,
+            adaptive=adaptive,
+        )
+    ]
     days = []
     records = []
     omitted = []
@@ -99,6 +103,11 @@ def evaluate(
                 journal.extend(dict(r, symbol=symbol, date=day) for r in log)
             for v in versions:
                 trades = deals[v]
+                if low_trades is not None:
+                    low_trades.extend(
+                        dict(r, version=v, symbol=symbol, date=day)
+                        for r in alternative[v]
+                    )
                 for r in trades:
                     records.append(dict(r, version=v, symbol=symbol, date=day))
                 days.append(
@@ -119,7 +128,7 @@ def evaluate(
     if seen != set(DEFAULT_SYMBOLS):
         raise ValueError("missing symbol")
     return (
-        pd.DataFrame(records),
+        as_table(records, TRADES),
         pd.DataFrame(days),
         pd.DataFrame(omitted, columns=["symbol", "date", "reason"]),
     )
@@ -129,9 +138,10 @@ def summarize(trades, daily, calendar, versions=VERSIONS):
     stats = []
     curves = []
     for v in versions:
+        version_daily = daily[daily.version == v]
+        version_trades = trades[trades.version == v]
         for s in (*DEFAULT_SYMBOLS, "portfolio"):
-            d = daily[daily.version == v]
-            t = trades[trades.version == v]
+            d, t = version_daily, version_trades
             weights = len(DEFAULT_SYMBOLS)
             if s != "portfolio":
                 d = d[d.symbol == s]
@@ -249,44 +259,58 @@ def run(
     quality=False,
     adaptive=False,
 ):
-    quality = quality or adaptive
-    multi = multi or quality
-    context = context or exits or dynamic or multi
-    frames, calendar, manifest = load_panel(panel, cache, out)
-    journal = [] if timed or context else None
-    decisions = [] if context else None
-    trades, daily, omitted = evaluate(
-        frames,
-        calendar,
-        journal=journal,
-        decisions=decisions,
+    mode = suite(
+        timed=timed,
+        context=context,
         exits=exits,
         dynamic=dynamic,
         multi=multi,
         quality=quality,
         adaptive=adaptive,
     )
+    with stage(out, panel, "compare") as (folder, batch):
+        batch.update(mode=mode, versions=SUITES[mode])
+        _compare(panel, cache, folder, mode, batch)
+
+
+def _compare(panel, cache, out, mode, batch):
+    versions = SUITES[mode]
+    context = mode not in ("versions", "timing")
+    adaptive = mode == "v12"
+    frames, calendar, manifest = load_panel(panel, cache, out)
+    batch["market"] = manifest
+    journal = [] if mode != "versions" else None
+    decisions = [] if context else None
+    low_trades = [] if adaptive else None
+    trades, daily, omitted = evaluate(
+        frames,
+        calendar,
+        journal=journal,
+        low_trades=low_trades,
+        decisions=decisions,
+        exits=mode == "exits",
+        dynamic=mode == "dynamic",
+        multi=mode == "v10",
+        quality=mode == "v11",
+        adaptive=adaptive,
+    )
     if adaptive:
+        as_table(low_trades, TRADES).to_csv(out / f"{panel}_low_first.csv", index=False)
         # Keep the same trade schema even in panels with no V11/V12 fills.
         for field in (*fangfangtu_exits.v11.FIELDS, *fangfangtu_exits.v12.FIELDS):
             if field not in trades:
                 trades[field] = None
-    versions = background.CONTEXT if context else TIMED if timed else VERSIONS
-    if multi:
-        versions = V12 if adaptive else V11 if quality else V10
-    elif dynamic:
-        versions = fangfangtu_exits.DYNAMIC
-    elif exits:
-        versions = fangfangtu_exits.EXITS
     summary, curves = summarize(trades, daily, calendar, versions)
     yearly = (1 + curves[["gross", "net", "one_tick"]]).groupby(
         [curves.version, curves.symbol, curves.date.str[:4].rename("year")]
     ).prod() - 1
     out.mkdir(exist_ok=True, parents=True)
     if context:
-        pd.DataFrame(decisions).to_csv(out / f"{panel}_decisions.csv", index=False)
+        as_table(decisions, screens(versions)).to_csv(
+            out / f"{panel}_decisions.csv", index=False
+        )
     if journal is not None:
-        pd.DataFrame(journal).to_csv(out / f"{panel}_orders.csv", index=False)
+        as_table(journal, ORDERS).to_csv(out / f"{panel}_orders.csv", index=False)
     for name, table in [
         ("trades", trades),
         ("daily", daily),
@@ -358,23 +382,16 @@ if __name__ == "__main__":
         )
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
-        out = args.out or Path(
-            "results/fft-v12"
-            if args.v12
-            else "results/fft-v11"
-            if args.v11
-            else "results/fft-v10"
-            if args.v10
-            else "results/fft-dynamic"
-            if args.dynamic
-            else "results/fft-exits"
-            if args.exits
-            else "results/fft-context"
-            if args.context
-            else "results/fft-timing"
-            if args.timed
-            else "results/fft-versions"
+        name = suite(
+            timed=args.timed,
+            context=args.context,
+            exits=args.exits,
+            dynamic=args.dynamic,
+            multi=args.v10,
+            quality=args.v11,
+            adaptive=args.v12,
         )
+        out = args.out or Path("results") / f"fft-{name}"
         run(
             panel,
             args.cache,

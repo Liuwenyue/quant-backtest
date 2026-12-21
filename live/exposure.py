@@ -82,22 +82,19 @@ def projected(limits, symbol, side, qty, price, existing, orders):
                 if value <= 0:
                     raise LiveGateError("Invalid open order price")
                 price = max(price, value)
-    pending[side] += qty
-    long_end = existing + pending["buy"]
-    short_end = existing - pending["sell"]
-    worst = max((long_end, short_end), key=abs)
-    delta = qty if side == "buy" else -qty
     result = check_position_limits(
         limits,
         order_qty=qty,
         side=side,
         reference_price=price,
-        existing_signed_shares=worst - delta,
+        existing_signed_shares=existing,
+        pending_buys=pending["buy"],
+        pending_sells=pending["sell"],
     )
     return dict(
         result,
-        max_signed_shares=long_end,
-        min_signed_shares=short_end,
+        pending_buys=pending["buy"],
+        pending_sells=pending["sell"],
         reference_price=price,
     )
 
@@ -152,9 +149,13 @@ class OrderBook:
     def reserve(self, cid, symbol, side, qty, price):
         if cid in self.entries:
             raise LiveGateError("Duplicate pending client_order_id")
-        self.entries[cid] = dict(
-            symbol=symbol, side=side, qty=qty, price=price, id=None
-        )
+        self.entries[cid] = {
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "price": price,
+            "id": None,
+        }
         self.save()
 
     def acknowledge(self, cid, order):
@@ -177,10 +178,10 @@ def cancel_report(client):
             canceled.append(row)
         else:
             failed.append(row)
-    return dict(
-        canceled_count=len(canceled),
-        canceled_orders=canceled,
-        failed_orders=failed,
-        remaining_ids=sorted(remaining),
-        complete=not failed and not remaining,
-    )
+    return {
+        "canceled_count": len(canceled),
+        "canceled_orders": canceled,
+        "failed_orders": failed,
+        "remaining_ids": sorted(remaining),
+        "complete": not failed and not remaining,
+    }

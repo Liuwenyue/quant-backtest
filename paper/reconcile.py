@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -35,7 +35,7 @@ def _optional_float(value) -> float | None:
     if value is None or value == "":
         return None
     if isinstance(value, bool):
-        raise ValueError("expected numeric value, got bool")
+        raise ValueError("expected numeric value, got bool")  # noqa: TRY004 - preserve the validation API
     number = float(value)
     if not math.isfinite(number):
         raise ValueError(f"expected finite numeric value, got {value!r}")
@@ -134,7 +134,7 @@ class AuditStore:
 
     def log_event(self, event: str, payload: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
-            "logged_at": datetime.now(timezone.utc).isoformat(),
+            "logged_at": datetime.now(UTC).isoformat(),
             "event": event,
             "role": "not official",
             **dict(payload),

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -14,6 +13,7 @@ import pandas as pd
 
 from engine.calendar import nyse
 from engine.fangfangtu import DEFAULT_SYMBOLS, FIELDS, metrics, replay_day
+from engine.fangfangtu_batch import digest
 
 HISTORY_URL = (
     "https://huggingface.co/datasets/deerfieldgreen/stk-intraday-data-1min/resolve/"
@@ -51,7 +51,7 @@ def fetch(path, url):
             check=True,
         )
         temp.replace(path)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest(path)
 
 
 def yahoo(cache, symbol, manifest=None):
@@ -284,7 +284,15 @@ def historical(cache):
     path = cache / "history.parquet"
     if fetch(path, HISTORY_URL) != HISTORY_SHA:
         raise ValueError("historical file checksum mismatch")
-    q = pd.read_parquet(path)
+    columns = [
+        str(("date", "")),
+        *(
+            str((symbol, field))
+            for symbol in DEFAULT_SYMBOLS
+            for field in (*PRICE, "volume")
+        ),
+    ]
+    q = pd.read_parquet(path, columns=columns)
     q.columns = pd.MultiIndex.from_tuples([ast.literal_eval(c) for c in q.columns])
     q.index = q.pop(("date", ""))
     q = q.sort_index()

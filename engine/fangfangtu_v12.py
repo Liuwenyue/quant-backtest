@@ -1,6 +1,6 @@
 """Regime-dependent second entries on the V11_only4 baseline."""
 
-from engine.fangfangtu_v10 import direction
+from engine.fangfangtu_v10 import direction, session_ema
 
 BASE = "V11_only4"
 STEPS = ("V12.1", "V12.2", "V12.3")
@@ -43,12 +43,13 @@ def allowed(info, version):
     return info["trend_ok"] and (version == "V12.1" or info["reversal_ok"])
 
 
-def lost_ema(closed, side):
+def lost_ema(closed, side, means=None):
     """Require two contrary bodies closing across the live EMA20, session seeded."""
-    ema = closed[0].c
-    count = 0
-    for bar in closed:
-        ema += 2 / 21 * (bar.c - ema)
-        contrary = side * (bar.c - bar.o) < 0 and side * (bar.c - ema) < 0
-        count = count + 1 if contrary else 0
-    return count >= 2
+    if len(closed) < 2:
+        return False
+    if means is None:
+        means = session_ema(closed)
+    return all(
+        side * (closed[i].c - closed[i].o) < 0 and side * (closed[i].c - means[i]) < 0
+        for i in (len(closed) - 2, len(closed) - 1)
+    )

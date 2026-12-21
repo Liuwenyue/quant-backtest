@@ -838,9 +838,9 @@ def test_pending_concurrent_and_released(mock_entry, tmp_path):
     second = LiveSession(
         client, position_limits=session.position_limits, log_dir=tmp_path
     )
-    order = dict(
-        id="one", symbol="NVDA", side="buy", qty="6", filled_qty="0", status="new"
-    )
+    order = {
+        "id": "one", "symbol": "NVDA", "side": "buy", "qty": "6", "filled_qty": "0", "status": "new"
+    }
     client.get_order = Mock(return_value=order)
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(send, 6, s) for s in (session, second)]
@@ -851,19 +851,19 @@ def test_pending_concurrent_and_released(mock_entry, tmp_path):
 
 
 def test_open_partial_and_opposing_orders(mock_entry):
-    session, client, send = mock_entry
+    _session, client, send = mock_entry
     client.list_orders.return_value = [
-        dict(
-            id="one",
-            symbol="NVDA",
-            side="buy",
-            qty="7",
-            filled_qty="2",
-            status="partially_filled",
-        ),
-        dict(
-            id="two", symbol="NVDA", side="sell", qty="6", filled_qty="0", status="new"
-        ),
+        {
+            "id": "one",
+            "symbol": "NVDA",
+            "side": "buy",
+            "qty": "7",
+            "filled_qty": "2",
+            "status": "partially_filled",
+        },
+        {
+            "id": "two", "symbol": "NVDA", "side": "sell", "qty": "6", "filled_qty": "0", "status": "new"
+        },
     ]
     with pytest.raises(LiveGateError, match="max_shares"):
         send(6)
@@ -881,12 +881,12 @@ def test_limit_and_market_price_guard(mock_entry):
 
 
 def test_partial_halt_and_pending_cancel(mock_entry, tmp_path):
-    session, client, send = mock_entry
+    session, client, _send = mock_entry
     client.cancel_all_orders = lambda: [
         {"id": "one", "status": 200},
         {"id": "two", "status": 500},
     ]
-    client.list_orders.return_value = [dict(id="two", status="pending_cancel")]
+    client.list_orders.return_value = [{"id": "two", "status": "pending_cancel"}]
     with pytest.raises(LiveGateError, match="1 canceled"):
         session.manual_halt(operator="ops", reason="test")
     assert session.kill_switch.is_halted
@@ -897,20 +897,20 @@ def test_partial_halt_and_pending_cancel(mock_entry, tmp_path):
 def test_ambiguous_submit_retains_reservation(mock_entry):
     from unittest.mock import Mock
 
-    session, client, send = mock_entry
+    _session, client, send = mock_entry
     client.submit_order.side_effect = TimeoutError
     with pytest.raises(TimeoutError):
         send(6, client_order_id="unknown")
     client.order_by_client_id = Mock(
-        return_value=dict(
-            id="one",
-            client_order_id="unknown",
-            symbol="NVDA",
-            side="buy",
-            qty="6",
-            filled_qty="0",
-            status="new",
-        )
+        return_value={
+            "id": "one",
+            "client_order_id": "unknown",
+            "symbol": "NVDA",
+            "side": "buy",
+            "qty": "6",
+            "filled_qty": "0",
+            "status": "new",
+        }
     )
     with pytest.raises(LiveGateError, match="max_shares"):
         send(6)

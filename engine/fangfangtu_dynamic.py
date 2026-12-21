@@ -41,10 +41,16 @@ class Rolling:
     strong_checks: int = 0
     last_regime: str = "initial"
     trail: bool = False
+    regimes: dict | None = None
 
     def update(self, window, side, entry, level, i, initial):
         """Call before block i with exactly the preceding twelve closed bars."""
-        kind, direction = regime(window)
+        if self.regimes is None:
+            kind, direction = regime(window)
+        else:
+            if i not in self.regimes:
+                self.regimes[i] = regime(window)
+            kind, direction = self.regimes[i]
         self.checks += 1
         self.last_regime = f"{kind}/{direction * side}"
         trend = kind in ("tight", "breakout")

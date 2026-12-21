@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from live.risk import LiveConfirmation, LiveGateError
@@ -116,7 +116,7 @@ class LiveAuditStore(AuditStore):
 
     def log_event(self, event: str, payload: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
-            "logged_at": datetime.now(timezone.utc).isoformat(),
+            "logged_at": datetime.now(UTC).isoformat(),
             "event": event,
             "live": True,
             "role": "not official",
@@ -135,7 +135,7 @@ class LiveAuditStore(AuditStore):
         signal_bar: Mapping[str, object],
     ) -> dict[str, object]:
         record: dict[str, object] = {
-            "logged_at": datetime.now(timezone.utc).isoformat(),
+            "logged_at": datetime.now(UTC).isoformat(),
             "live": True,
             "order_id": str(order_id),
             "symbol": str(symbol),

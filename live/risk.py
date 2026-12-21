@@ -7,15 +7,15 @@ stay off unless independently precommitted with explicit limits.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 import json
 import math
 import os
-from pathlib import Path
 import tempfile
 import threading
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 
 from engine.breaker import CircuitBreaker, DayState, note_exit, resolve_breaker
 from paper.reconcile import redact_secrets
@@ -147,7 +147,7 @@ def verify_live_confirmation(
     *,
     symbol: str,
     side: str,
-    qty: int | float,
+    qty: float,
 ) -> LiveConfirmation:
     """Verify that confirmation is valid and strictly bound to this live order."""
     conf = parse_live_confirmation(confirmation)
@@ -217,6 +217,8 @@ def check_position_limits(
     side: str,
     reference_price: float,
     existing_signed_shares: float = 0.0,
+    pending_buys: float = 0.0,
+    pending_sells: float = 0.0,
 ) -> dict[str, float]:
     """Check both single-order and projected post-order exposure against precommitted limits."""
     valid = validate_position_limits(limits)
@@ -227,7 +229,14 @@ def check_position_limits(
     if isinstance(existing_signed_shares, bool) or not math.isfinite(float(existing_signed_shares)):
         raise LiveGateError("existing_signed_shares must be a finite number")
     delta = qty if side == "buy" else -qty
-    projected_shares = abs(float(existing_signed_shares) + delta)
+    for value in (pending_buys, pending_sells):
+        if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise LiveGateError("Invalid pending exposure")
+    after = float(existing_signed_shares) + delta
+    projected_shares = max(abs(after + pending_buys), abs(after - pending_sells))
+    if pending_buys or pending_sells:
+        projected_shares = max(projected_shares, abs(existing_signed_shares+pending_buys),
+                               abs(existing_signed_shares-pending_sells))
     order_notional = qty * price
     projected_notional = projected_shares * price
     if qty > valid.max_shares or projected_shares > valid.max_shares:
@@ -252,7 +261,7 @@ def check_position_limits(
 class PrecommittedBreakerRecord:
     """Provenance record required before automatic live circuit-breaker switches may turn on."""
 
-    breaker: CircuitBreaker = CircuitBreaker()
+    breaker: CircuitBreaker = field(default_factory=CircuitBreaker)
     record_id: str = ""
     independent_of_bundled_window: bool = False
 
@@ -356,7 +365,7 @@ class KillSwitch:
             halted=True,
             reason=clean_reason,
             operator=clean_op,
-            updated_at=datetime.now(timezone.utc).isoformat(),
+            updated_at=datetime.now(UTC).isoformat(),
         )
         with self._lock:
             self._save(next_state)
@@ -372,7 +381,7 @@ class KillSwitch:
             halted=False,
             reason=clean_reason,
             operator=clean_op,
-            updated_at=datetime.now(timezone.utc).isoformat(),
+            updated_at=datetime.now(UTC).isoformat(),
         )
         with self._lock:
             self._save(next_state)

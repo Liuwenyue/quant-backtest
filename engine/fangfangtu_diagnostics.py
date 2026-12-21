@@ -8,6 +8,35 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from engine.fangfangtu import DEFAULT_SYMBOLS
+from engine.fangfangtu_batch import stage
+
+WEIGHT = len(DEFAULT_SYMBOLS)
+
+
+def trade_tables(trades, versions, keys):
+    return {
+        v: trades[trades.version.eq(v)].set_index(keys, verify_integrity=True)
+        for v in versions
+    }
+
+
+def concentration(group, symbol, *, include_net=True):
+    if not group.net.gt(0).any():
+        return {}
+    best = group.net.idxmax()
+    remaining = group.drop(best).groupby("date").net.sum() / (
+        WEIGHT if symbol == "portfolio" else 1
+    )
+    values = {
+        "best_date": group.at[best, "date"],
+        "best_symbol": group.at[best, "symbol"],
+    }
+    if include_net:
+        values["best_net"] = group.at[best, "net"]
+    values["net_without_best"] = (1 + remaining).prod() - 1
+    return values
+
 
 def paired_weeks(curves, draws=10000, seed=7, versions=("V6_good", "V7")):
     daily = curves[curves.symbol == "portfolio"].pivot(
@@ -60,7 +89,7 @@ def compare_exits(t, keys, panel, out):
         "v8_only": len(new) - len(shared),
     }
     for v in ("v7", "v8"):
-        daily = shared.groupby("date")["net_" + v].sum() / 3
+        daily = shared.groupby("date")["net_" + v].sum() / WEIGHT
         nav = np.r_[1.0, (1 + daily).cumprod()]
         result[v + "_shared_net"] = nav[-1] - 1
         result[v + "_shared_dd"] = max(1 - nav / np.maximum.accumulate(nav))
@@ -73,7 +102,9 @@ def commission_sensitivity(trades):
     for symbol, group in [*trades.groupby("symbol"), ("portfolio", trades)]:
         for rate in (0, 0.0001, 0.0002, 0.0003):
             net = group.gross - 2 * rate * group.fraction
-            daily = net.groupby(group.date).sum() / (3 if symbol == "portfolio" else 1)
+            daily = net.groupby(group.date).sum() / (
+                WEIGHT if symbol == "portfolio" else 1
+            )
             rows.append(
                 {"symbol": symbol, "per_side": rate, "net": (1 + daily).prod() - 1}
             )
@@ -94,7 +125,9 @@ def matched_draws(pool, selected, draws=10000, seed=7):
         order = rng.random((draws, len(group))).argsort(axis=1)[:, :n]
         cols = dates.get_indexer(group.date)[order]
         np.add.at(
-            daily, (np.arange(draws)[:, None], cols), group.net.to_numpy()[order] / 3
+            daily,
+            (np.arange(draws)[:, None], cols),
+            group.net.to_numpy()[order] / WEIGHT,
         )
     return (1 + daily).prod(axis=1) - 1
 
@@ -140,7 +173,7 @@ def dynamic_diagnostics(t, curves, keys, panel, out):
         group = v.reset_index()
         if symbol != "portfolio":
             group = group[group.symbol == symbol]
-        weight = 3 if symbol == "portfolio" else 1
+        weight = WEIGHT if symbol == "portfolio" else 1
         row = {"symbol": symbol, "trades": len(group)}
         if group.net.gt(0).any():
             best = group.net.idxmax()
@@ -165,7 +198,7 @@ def dynamic_diagnostics(t, curves, keys, panel, out):
             pool.loc[v.index, "net"], v.net, check_exact=True
         )
         draws = matched_draws(pool.reset_index(), v.reset_index())
-        actual = (1 + v.groupby(level="date").net.sum() / 3).prod() - 1
+        actual = (1 + v.groupby(level="date").net.sum() / WEIGHT).prod() - 1
         row.update(
             random_p025=np.quantile(draws, 0.025),
             random_median=np.median(draws),
@@ -183,10 +216,7 @@ def multi_diagnostics(t, curves, decisions, keys, panel, out):
     versions = ["V9.5", "V10.1", "V10.2", "V10.3", "V10.4", "V10.5"]
     focus = t[t.version == "V10.5"]
     fields = ["entry_time", "entry", "fraction", "exit_time", "exit", "reason", "net"]
-    tables = {
-        v: t[t.version == v].set_index(keys, verify_integrity=True)[fields]
-        for v in versions
-    }
+    tables = {v: f[fields] for v, f in trade_tables(t, versions, keys).items()}
     paired = pd.concat(tables, axis=1).sort_index()
     paired.columns = ["_".join(c) for c in paired.columns]
     for v in versions[:-1]:
@@ -207,17 +237,7 @@ def multi_diagnostics(t, curves, decisions, keys, panel, out):
             "scalp": int(group["style"].eq("scalp").sum()),
             "swing": int(group["style"].eq("swing").sum()),
         }
-        if group.net.gt(0).any():
-            best = group.net.idxmax()
-            remaining = group.drop(best).groupby("date").net.sum() / (
-                3 if symbol == "portfolio" else 1
-            )
-            row.update(
-                best_date=group.at[best, "date"],
-                best_symbol=group.at[best, "symbol"],
-                best_net=group.at[best, "net"],
-                net_without_best=(1 + remaining).prod() - 1,
-            )
+        row.update(concentration(group, symbol, include_net=True))
         if symbol == "portfolio" and panel in ("history", "bridge"):
             for version, key in [("V9.5", "overall"), ("V10.4", "style")]:
                 weeks, (low, high) = paired_weeks(curves, versions=(version, "V10.5"))
@@ -255,10 +275,7 @@ def quality_diagnostics(t, curves, decisions, keys, panel, out):
     versions = ["V10.4", *(f"V11.{i}" for i in range(1, 7))]
     gates = ["legs_ok", "edge_ok", "ema_ok", "pattern_ok", "trap_ok"]
     fields = ["entry_time", "entry", "fraction", "exit_time", "exit", "reason", "net"]
-    tables = {
-        v: t[t.version == v].set_index(keys, verify_integrity=True)[fields]
-        for v in versions
-    }
+    tables = {v: f[fields] for v, f in trade_tables(t, versions, keys).items()}
     baseline = tables[versions[0]]
     paired = pd.concat(
         {v: df[["net"]] for v, df in tables.items()}, axis=1
@@ -319,17 +336,7 @@ def quality_diagnostics(t, curves, decisions, keys, panel, out):
                 "best_net": None,
                 "net_without_best": None,
             }
-            if group.net.gt(0).any():
-                best = group.net.idxmax()
-                remaining = group.drop(best).groupby("date").net.sum() / (
-                    3 if symbol == "portfolio" else 1
-                )
-                row.update(
-                    best_date=group.at[best, "date"],
-                    best_symbol=group.at[best, "symbol"],
-                    best_net=group.at[best, "net"],
-                    net_without_best=(1 + remaining).prod() - 1,
-                )
+            row.update(concentration(group, symbol, include_net=True))
             if (
                 v == "V11.6"
                 and symbol == "portfolio"
@@ -349,9 +356,7 @@ def adaptive_diagnostics(t, curves, paths, keys, panel, out):
     """Pair entries by order window. Excursions are audit outputs only."""
     base = "V11_only4"
     versions = [base, "V12.1", "V12.2", "V12.3", "V12_1R", "V12_1R_cross"]
-    tables = {
-        v: t[t.version.eq(v)].set_index(keys, verify_integrity=True) for v in versions
-    }
+    tables = trade_tables(t, versions, keys)
     paired = pd.concat(
         {v: frame.net for v, frame in tables.items()}, axis=1
     ).sort_index()
@@ -373,10 +378,22 @@ def adaptive_diagnostics(t, curves, paths, keys, panel, out):
     rows = []
     for v in versions:
         subset = paths[paths.version.eq(v)]
-        pd.testing.assert_index_equal(
-            subset.set_index(keys).index.sort_values(),
-            tables[v].index.sort_values(),
-            exact=False,
+        cols = [
+            "entry_time",
+            "entry",
+            "initial_stop",
+            "exit_time",
+            "exit",
+            "reason",
+            "net",
+            "setup_context",
+        ]
+        pd.testing.assert_frame_equal(
+            subset.set_index(keys, verify_integrity=True)[cols].sort_index(),
+            tables[v][cols].sort_index(),
+            check_dtype=False,
+            check_index_type=False,
+            check_exact=True,
         )
         for symbol in sorted(curves.symbol.unique()):
             group = (
@@ -396,16 +413,7 @@ def adaptive_diagnostics(t, curves, paths, keys, panel, out):
                 "best_symbol": None,
                 "net_without_best": None,
             }
-            if group.net.gt(0).any():
-                best = group.net.idxmax()
-                remaining = group.drop(best).groupby("date").net.sum() / (
-                    3 if symbol == "portfolio" else 1
-                )
-                row.update(
-                    best_date=group.at[best, "date"],
-                    best_symbol=group.at[best, "symbol"],
-                    net_without_best=(1 + remaining).prod() - 1,
-                )
+            row.update(concentration(group, symbol, include_net=False))
             if (
                 v == "V12.3"
                 and symbol == "portfolio"
@@ -419,22 +427,27 @@ def adaptive_diagnostics(t, curves, paths, keys, panel, out):
 
 
 def diagnostics(panel, out):
+    with stage(out, panel, "diagnostics") as (folder, batch):
+        return _diagnose(panel, out, folder, batch["versions"])
+
+
+def _diagnose(panel, source, out, versions):
     def read(name):
-        return pd.read_csv(out / f"{panel}_{name}.csv")
+        return pd.read_csv(source / f"{panel}_{name}.csv")
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
-    if "V12.3" in set(read("summary").version):
+    if "V12.3" in versions:
         return adaptive_diagnostics(
             t, read("curves"), read("excursions"), keys, panel, out
         )
-    if "V11.6" in set(read("summary").version):
+    if "V11.6" in versions:
         return quality_diagnostics(
             t, read("curves"), read("decisions"), keys, panel, out
         )
-    if "V10.5" in set(read("summary").version):
+    if "V10.5" in versions:
         return multi_diagnostics(t, read("curves"), read("decisions"), keys, panel, out)
-    if "V9.5" in set(read("summary").version):
+    if "V9.5" in versions:
         return dynamic_diagnostics(t, read("curves"), keys, panel, out)
     exits = "V8" in set(t.version)
     versions = ("V7", "V8") if exits else ("V6_good", "V7")
@@ -452,7 +465,7 @@ def diagnostics(panel, out):
         result["shared"] = len(v.merge(baseline[keys], on=keys, validate="one_to_one"))
     if len(v):
         best = v.net.idxmax()
-        daily = v.drop(best).groupby("date").net.sum() / 3
+        daily = v.drop(best).groupby("date").net.sum() / WEIGHT
         result.update(
             best_date=v.at[best, "date"],
             best_symbol=v.at[best, "symbol"],

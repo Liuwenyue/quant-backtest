@@ -32,12 +32,21 @@ def latest(bars, n):
     return direction(combine(bars[end - n : end]))
 
 
-def always_in(bars):
-    """Two strong closes beyond the preceding half-hour establish a bias."""
+def session_ema(bars):
     ema = bars[0].c
+    values = []
+    for bar in bars:
+        ema += 2 / 21 * (bar.c - ema)
+        values.append(ema)
+    return values
+
+
+def always_in(bars, means=None):
+    """Two strong closes beyond the preceding half-hour establish a bias."""
+    means = session_ema(bars) if means is None else means
     bias = age = contrary = 0
     for i, bar in enumerate(bars):
-        ema += 2 / 21 * (bar.c - ema)
+        ema = means[i]
         if i < 7:
             continue
         prev = bars[i - 1]
@@ -80,7 +89,7 @@ def phase(bars, side, age):
     return "late"
 
 
-def assess(closed, side):
+def assess(closed, side, means=None):
     """Only completed five-minute bars, through the signal, may be passed."""
     if len(closed) < 13:
         raise ValueError("Need one hour plus signal")
@@ -91,7 +100,7 @@ def assess(closed, side):
         if opening * (2 * closed[-1].c - box.h - box.l) <= 0:
             opening = 0
     fast, slow = latest(closed, 3), latest(closed, 12)
-    bias, age = always_in(closed)
+    bias, age = always_in(closed, means)
     market = phase(closed, bias, age)
     swing = (bias == side and market in ("early", "middle")) or (
         market == "neutral" and fast == slow == side

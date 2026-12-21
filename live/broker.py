@@ -16,10 +16,10 @@ import requests
 
 from live.risk import LiveConfirmation, verify_live_confirmation
 from paper.broker import (
-    KEY_ENV_VAR as KEY_ENV_VAR,
-    SECRET_ENV_VAR as SECRET_ENV_VAR,
-    MissingCredentialsError as MissingCredentialsError,
+    KEY_ENV_VAR,
     PAPER_DATA_URL,
+    SECRET_ENV_VAR,
+    MissingCredentialsError,
     _build_order_payload,
     _fetch_paginated_iex_bars,
     _perform_alpaca_request,
@@ -29,11 +29,26 @@ from paper.broker import (
     validate_data_url,
 )
 
+__all__ = [
+    'KEY_ENV_VAR',
+    'LIVE_DATA_URL',
+    'LIVE_TRADING_URL',
+    'SECRET_ENV_VAR',
+    'AlpacaLiveClient',
+    'LiveTradingHostError',
+    'MissingCredentialsError',
+    'validate_live_trading_url',
+]
+
 LIVE_TRADING_URL = "https://api.alpaca.markets"
 LIVE_DATA_URL = PAPER_DATA_URL
 
 _LIVE_TRADING_HOST = "api.alpaca.markets"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+class BrokerResponseError(RuntimeError):
+    """The remote service returned an unexpected response schema."""
 
 
 class LiveTradingHostError(ValueError):
@@ -153,27 +168,27 @@ class AlpacaLiveClient:
         )
         data = self._request("POST", self.trading_url, "/v2/orders", json_body=payload)
         if not isinstance(data, dict):
-            raise RuntimeError("unexpected response payload from POST /v2/orders")
+            raise BrokerResponseError("unexpected response payload from POST /v2/orders")
         return data
 
     def order_by_client_id(self, client_id: str) -> dict:
         data = self._request("GET", self.trading_url, "/v2/orders:by_client_order_id",
                              params={"client_order_id": _validate_order_id(client_id)})
         if not isinstance(data, dict):
-            raise RuntimeError("Unexpected order lookup response")
+            raise BrokerResponseError("Unexpected order lookup response")
         return data
 
     def get_order(self, order_id: str) -> dict:
         cleaned = _validate_order_id(order_id)
         data = self._request("GET", self.trading_url, f"/v2/orders/{cleaned}")
         if not isinstance(data, dict):
-            raise RuntimeError("unexpected response payload from GET /v2/orders/{id}")
+            raise BrokerResponseError("unexpected response payload from GET /v2/orders/{id}")
         return data
 
     def list_positions(self) -> list[dict]:
         data = self._request("GET", self.trading_url, "/v2/positions")
         if not isinstance(data, list):
-            raise RuntimeError("unexpected response payload from GET /v2/positions")
+            raise BrokerResponseError("unexpected response payload from GET /v2/positions")
         return data
 
     def list_orders(self, *, status: str = "open", limit: int = 100) -> list[dict]:
@@ -188,7 +203,7 @@ class AlpacaLiveClient:
             params={"status": status, "limit": limit},
         )
         if not isinstance(data, list):
-            raise RuntimeError("unexpected response payload from GET /v2/orders")
+            raise BrokerResponseError("unexpected response payload from GET /v2/orders")
         return data
 
     def cancel_order(self, order_id: str) -> dict:
@@ -203,7 +218,7 @@ class AlpacaLiveClient:
         if data is None:
             return []
         if not isinstance(data, list):
-            raise RuntimeError("unexpected response payload from DELETE /v2/orders")
+            raise BrokerResponseError("unexpected response payload from DELETE /v2/orders")
         return data
 
     def fetch_iex_bars(self, symbol: str, start: str, end: str) -> pd.DataFrame:

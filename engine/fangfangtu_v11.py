@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from engine.fangfangtu_patterns import SCALE
 from engine.fangfangtu_timing import good_signal
+from engine.fangfangtu_v10 import session_ema
 
 GATES = ("legs_ok", "edge_ok", "ema_ok", "pattern_ok", "trap_ok")
 STEPS = tuple(f"V11.{n}" for n in range(1, 7))
@@ -31,12 +32,14 @@ def allowed(row, version):
     return all(row[k] for k in GATES[:count])
 
 
-def ema_tests(bars):
+def ema_tests(bars, means=None, side=1):
     """Count distinct EMA tests since the last six-bar clear run, not minutes."""
-    ema = bars[0].c
+    if means is None:
+        means = session_ema(bars)
+        side = 1
     clear = anchor = tests = 0
-    for b in bars:
-        ema += 2 / 21 * (b.c - ema)
+    for i, b in enumerate(bars):
+        ema = side * means[i]
         if b.l > ema:
             clear += 1
             if clear >= 6:
@@ -61,7 +64,7 @@ def open_gap(bars):
     return False
 
 
-def assess(closed, order, info):
+def assess(closed, order, info, means=None):
     first, failed = order.first, order.failed
     if not (len(closed) >= 13 and 3 <= first < failed < len(closed)):
         raise ValueError("Missing pullback history")
@@ -76,7 +79,7 @@ def assess(closed, order, info):
     bounce = max(b.h for b in bars[first:failed])
     retest = min(b.l for b in bars[failed:])
     legs = min(peak - pivot, bounce - pivot, bounce - retest)
-    tests, clear, reclaim = ema_tests(bars)
+    tests, clear, reclaim = ema_tests(bars, means, side)
     micro = 48 * abs(retest - pivot) <= total and 24 * (bounce - pivot) >= total
     gap = open_gap(bars)
     recovered = bars[-1].c > pivot
