@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 from pathlib import Path
+from uuid import uuid4
 
 from engine.breaker import DayState, blocks_entry
 from live.broker import AlpacaLiveClient
+from live.exposure import (
+    OrderBook,
+    cancel_report,
+    number,
+    price_bound,
+    projected,
+    serialized,
+)
 from live.reconcile import (
     DEFAULT_LIVE_LOG_DIR,
     LiveAuditStore,
@@ -29,6 +38,7 @@ from live.risk import (
     validate_position_limits,
     verify_live_confirmation,
 )
+from paper.broker import _validate_order_id
 from paper.reconcile import redact_secrets
 from paper.signals import ROLE_NOT_OFFICIAL, PaperSignal, locked_rules_dict
 
@@ -39,7 +49,9 @@ def _signed_position_shares(positions: list[dict], symbol: str) -> float:
     for pos in positions:
         if str(pos.get("symbol", "")).strip().upper() != target:
             continue
-        raw_qty = pos.get("qty", 0)
+        raw_qty = pos.get("qty")
+        if isinstance(raw_qty, bool):
+            raise LiveGateError("Invalid position qty")
         try:
             qty = float(raw_qty)
         except (TypeError, ValueError) as exc:
@@ -65,11 +77,16 @@ class LiveSession:
         *,
         position_limits: PositionLimits | None = None,
         breaker_record: PrecommittedBreakerRecord | None = None,
+        market_buffer: float = 0.01,
         log_dir: str | Path = DEFAULT_LIVE_LOG_DIR,
     ) -> None:
         if not isinstance(client, AlpacaLiveClient):
             raise LiveGateError("LiveSession requires an AlpacaLiveClient instance")
         self.client = client
+        self.market_buffer = number(market_buffer, 'market buffer')
+        if self.market_buffer < 0:
+            raise LiveGateError('Market buffer cannot be negative')
+        self.book = OrderBook(Path(log_dir), client)
         self.position_limits = (
             validate_position_limits(position_limits) if position_limits is not None else None
         )
@@ -107,6 +124,7 @@ class LiveSession:
             raise ValueError("live orders require locked engine rule constants")
         return validate_signal_bar(signal)
 
+    @serialized
     def record_realized_exit(self, date: str, reason: str, net: float) -> DayState:
         """Update per-session realized stop/net state for any precommitted automatic breaker."""
         day = str(date).strip()
@@ -128,11 +146,12 @@ class LiveSession:
         )
         return state
 
+    @serialized
     def submit_signal(
         self,
         signal: PaperSignal,
         *,
-        qty: int | float,
+        qty: float,
         confirmation: LiveConfirmation | Mapping[str, object] | None,
         order_type: str = "market",
         time_in_force: str = "day",
@@ -194,12 +213,9 @@ class LiveSession:
                 raise ValueError("limit_price must be positive for limit orders")
         elif limit_price is not None:
             raise ValueError("limit_price is only valid for limit orders")
-        if signal.intended_entry is not None:
-            ref_price = signal.intended_entry
-        elif order_type == "limit" and limit_price is not None:
-            ref_price = limit_price
-        else:
-            ref_price = signal_bar["close"]
+        client_order_id = (uuid4().hex if client_order_id is None else
+                           _validate_order_id(client_order_id, field='client_order_id'))
+        ref_price = price_bound(signal, signal_bar['close'], limit_price, self.market_buffer)
         check_position_limits(
             limits,
             order_qty=verified.qty,
@@ -207,15 +223,14 @@ class LiveSession:
             reference_price=ref_price,
             existing_signed_shares=0.0,
         )
-        positions = self.client.list_positions()
-        existing_shares = _signed_position_shares(positions, signal.symbol)
-        exposure = check_position_limits(
-            limits,
-            order_qty=verified.qty,
-            side=signal.order_side,
-            reference_price=ref_price,
-            existing_signed_shares=existing_shares,
-        )
+        orders = self.book.snapshot()
+        # Fills can move from orders into positions while the first request is in flight.
+        existing_shares = _signed_position_shares(self.client.list_positions(), signal.symbol)
+        exposure = projected(limits, signal.symbol, signal.order_side, verified.qty,
+                             ref_price, existing_shares, orders)
+        if self.kill_switch.is_halted:
+            raise LiveGateError('Manual kill-switch active')
+        self.book.reserve(client_order_id, signal.symbol, signal.order_side, verified.qty, ref_price)
         order = self.client.submit_order(
             symbol=signal.symbol,
             side=signal.order_side,
@@ -226,6 +241,7 @@ class LiveSession:
             limit_price=limit_price,
             client_order_id=client_order_id,
         )
+        self.book.acknowledge(client_order_id, order)
         order_id = str(order.get("id", ""))
         self.audit.record_signal_bar(
             order_id=order_id,
@@ -304,11 +320,12 @@ class LiveSession:
         )
         return row
 
+    @serialized
     def manual_halt(self, *, operator: str, reason: str) -> dict[str, object]:
         """Cancel all open orders and latch the kill-switch until explicitly cleared."""
         state = self.kill_switch.engage(operator=operator, reason=reason)
         try:
-            canceled = self.client.cancel_all_orders()
+            report = cancel_report(self.client)
         except Exception as exc:
             self.audit.log_event(
                 "live_manual_halt_cancel_failed",
@@ -326,21 +343,24 @@ class LiveSession:
             "operator": state.operator,
             "reason": state.reason,
             "updated_at": state.updated_at,
-            "canceled_count": len(canceled),
-            "canceled_orders": canceled,
+            **report,
         }
         self.audit.log_event(
-            "live_manual_halt",
+            "live_manual_halt" if report["complete"] else "live_manual_halt_cancel_failed",
             {
                 "operator": state.operator,
                 "reason": state.reason,
                 "updated_at": state.updated_at,
-                "canceled_count": len(canceled),
+                **report,
                 "role": ROLE_NOT_OFFICIAL,
             },
         )
+        if not report['complete']:
+            raise LiveGateError(f"Halt latched. Cancellation incomplete: {report['canceled_count']} canceled, "
+                                f"{len(report['failed_orders'])} failed, still open: {report['remaining_ids']}")
         return record
 
+    @serialized
     def clear_halt(self, *, operator: str, reason: str) -> KillSwitchState:
         """Explicitly clear the manual kill-switch latch and log the operator action."""
         state = self.kill_switch.clear(operator=operator, reason=reason)
@@ -392,13 +412,11 @@ class LiveSession:
         )
         return result
 
+    @serialized
     def cancel_all_orders(self) -> list[dict]:
-        results = self.client.cancel_all_orders()
-        self.audit.log_event(
-            "live_all_orders_canceled",
-            {
-                "canceled_count": len(results),
-                "role": ROLE_NOT_OFFICIAL,
-            },
-        )
-        return results
+        report = cancel_report(self.client)
+        self.audit.log_event('live_all_orders_canceled' if report['complete'] else
+                             'live_order_cancel_incomplete', report)
+        if not report['complete']:
+            raise LiveGateError('Cancellation incomplete. Inspect remaining orders.')
+        return report['canceled_orders']

@@ -7,8 +7,8 @@ submit any live order without a verified ``LiveConfirmation``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 from urllib.parse import urlparse
 
 import pandas as pd
@@ -16,10 +16,10 @@ import requests
 
 from live.risk import LiveConfirmation, verify_live_confirmation
 from paper.broker import (
-    KEY_ENV_VAR,
+    KEY_ENV_VAR as KEY_ENV_VAR,
+    SECRET_ENV_VAR as SECRET_ENV_VAR,
+    MissingCredentialsError as MissingCredentialsError,
     PAPER_DATA_URL,
-    SECRET_ENV_VAR,
-    MissingCredentialsError,
     _build_order_payload,
     _fetch_paginated_iex_bars,
     _perform_alpaca_request,
@@ -127,7 +127,7 @@ class AlpacaLiveClient:
         *,
         symbol: str,
         side: str,
-        qty: int | float,
+        qty: float,
         confirmation: LiveConfirmation | Mapping[str, object] | None,
         order_type: str = "market",
         time_in_force: str = "day",
@@ -154,6 +154,13 @@ class AlpacaLiveClient:
         data = self._request("POST", self.trading_url, "/v2/orders", json_body=payload)
         if not isinstance(data, dict):
             raise RuntimeError("unexpected response payload from POST /v2/orders")
+        return data
+
+    def order_by_client_id(self, client_id: str) -> dict:
+        data = self._request("GET", self.trading_url, "/v2/orders:by_client_order_id",
+                             params={"client_order_id": _validate_order_id(client_id)})
+        if not isinstance(data, dict):
+            raise RuntimeError("Unexpected order lookup response")
         return data
 
     def get_order(self, order_id: str) -> dict:

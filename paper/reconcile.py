@@ -62,11 +62,7 @@ class ReconciliationRow:
     role: str = "not official"
 
 
-def build_reconciliation_row(
-    signal: PaperSignal,
-    order: Mapping[str, object],
-) -> ReconciliationRow:
-    """Pair a causal engine signal with an Alpaca Paper order response."""
+def fill_details(signal, order):
     order_id = str(order.get("id", "")).strip()
     if not order_id:
         raise ValueError("order response missing order id")
@@ -91,6 +87,15 @@ def build_reconciliation_row(
     price_diff = None
     if actual_price is not None and signal.intended_entry is not None:
         price_diff = round(actual_price - signal.intended_entry, 6)
+    return order_id, actual_price, filled_qty, price_diff
+
+
+def build_reconciliation_row(
+    signal: PaperSignal,
+    order: Mapping[str, object],
+) -> ReconciliationRow:
+    """Pair a causal engine signal with an Alpaca Paper order response."""
+    order_id, actual_price, filled_qty, price_diff = fill_details(signal, order)
     return ReconciliationRow(
         signal_timestamp=signal.signal_timestamp,
         symbol=signal.symbol,
@@ -109,10 +114,10 @@ def build_reconciliation_row(
     )
 
 
-class PaperAuditStore:
+class AuditStore:
     """Append-only local JSONL logger and reconciliation writer with secret redaction."""
 
-    def __init__(self, log_dir: str | Path = DEFAULT_LOG_DIR, *, secrets: Iterable[str] = ()) -> None:
+    def __init__(self, log_dir: str | Path, *, secrets: Iterable[str] = ()) -> None:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._secrets = tuple(str(value) for value in secrets if value)
@@ -124,9 +129,8 @@ class PaperAuditStore:
     def _append_jsonl(self, path: Path, payload: Mapping[str, object]) -> None:
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
         safe = redact_secrets(raw, self._secrets)
-        with self._lock:
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(safe + "\n")
+        with self._lock, path.open("a", encoding="utf-8") as handle:
+            handle.write(safe + "\n")
 
     def log_event(self, event: str, payload: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
@@ -138,7 +142,7 @@ class PaperAuditStore:
         self._append_jsonl(self.events_path, record)
         return record
 
-    def record_reconciliation(self, row: ReconciliationRow) -> dict[str, object]:
+    def record_reconciliation(self, row) -> dict[str, object]:
         record = asdict(row)
         self._append_jsonl(self.reconciliation_path, record)
         flat = {
@@ -155,3 +159,8 @@ class PaperAuditStore:
             with self.reconciliation_csv_path.open("a", encoding="utf-8") as handle:
                 handle.write(safe_csv)
         return record
+
+
+class PaperAuditStore(AuditStore):
+    def __init__(self, log_dir=DEFAULT_LOG_DIR, *, secrets=()):
+        super().__init__(log_dir, secrets=secrets)

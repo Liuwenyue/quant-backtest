@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-import json
 import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-import threading
 
-import pandas as pd
-
-from paper.reconcile import _optional_float, redact_secrets
-from paper.signals import PaperSignal
 from live.risk import LiveConfirmation, LiveGateError
+from paper.reconcile import AuditStore, _optional_float, fill_details
+from paper.signals import PaperSignal
 
 DEFAULT_LIVE_LOG_DIR = Path("live_logs")
 REQUIRED_SIGNAL_BAR_KEYS = ("ts", "open", "high", "low", "close", "volume", "feed", "snapshot_sha256")
@@ -80,19 +76,7 @@ def build_live_reconciliation_row(
 ) -> LiveReconciliationRow:
     """Pair a causal engine signal, its live confirmation, and broker order response."""
     bar = validate_signal_bar(signal)
-    order_id = str(order.get("id", "")).strip()
-    if not order_id:
-        raise ValueError("order response missing order id")
-    order_symbol = str(order.get("symbol", "") or "").strip().upper()
-    if order_symbol and order_symbol != signal.symbol.strip().upper():
-        raise ValueError(
-            f"order symbol {order_symbol!r} does not match signal symbol {signal.symbol!r}"
-        )
-    order_side = str(order.get("side", "") or "").strip().lower()
-    if order_side and order_side != signal.order_side:
-        raise ValueError(
-            f"order side {order_side!r} does not match signal order_side {signal.order_side!r}"
-        )
+    order_id, actual_price, filled_qty, price_diff = fill_details(signal, order)
     order_qty = _optional_float(order.get("qty"))
     if order_qty is not None:
         if order_qty <= 0:
@@ -101,17 +85,6 @@ def build_live_reconciliation_row(
             raise ValueError(
                 f"order qty {order_qty} does not match confirmation qty {confirmation.qty}"
             )
-    actual_price = _optional_float(order.get("filled_avg_price"))
-    if actual_price is not None and actual_price <= 0:
-        raise ValueError("filled_avg_price must be positive when present")
-    filled_qty = _optional_float(order.get("filled_qty"))
-    if filled_qty is None:
-        filled_qty = 0.0
-    elif filled_qty < 0:
-        raise ValueError("filled_qty must be non-negative")
-    price_diff = None
-    if actual_price is not None and signal.intended_entry is not None:
-        price_diff = round(actual_price - signal.intended_entry, 6)
     return LiveReconciliationRow(
         live=True,
         confirmed_at=confirmation.confirmed_at,
@@ -134,25 +107,12 @@ def build_live_reconciliation_row(
     )
 
 
-class LiveAuditStore:
+class LiveAuditStore(AuditStore):
     """Append-only local JSONL/CSV logger for live orders, bars, and fills with redaction."""
 
     def __init__(self, log_dir: str | Path = DEFAULT_LIVE_LOG_DIR, *, secrets: Iterable[str] = ()) -> None:
-        self.log_dir = Path(log_dir)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        self._secrets = tuple(str(value) for value in secrets if value)
-        self._lock = threading.Lock()
-        self.events_path = self.log_dir / "events.jsonl"
+        super().__init__(log_dir, secrets=secrets)
         self.signal_bars_path = self.log_dir / "signal_bars.jsonl"
-        self.reconciliation_path = self.log_dir / "reconciliation.jsonl"
-        self.reconciliation_csv_path = self.log_dir / "reconciliation.csv"
-
-    def _append_jsonl(self, path: Path, payload: Mapping[str, object]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
-        safe = redact_secrets(raw, self._secrets)
-        with self._lock:
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(safe + "\n")
 
     def log_event(self, event: str, payload: Mapping[str, object]) -> dict[str, object]:
         record: dict[str, object] = {
@@ -185,22 +145,4 @@ class LiveAuditStore:
             **dict(signal_bar),
         }
         self._append_jsonl(self.signal_bars_path, record)
-        return record
-
-    def record_reconciliation(self, row: LiveReconciliationRow) -> dict[str, object]:
-        record = asdict(row)
-        self._append_jsonl(self.reconciliation_path, record)
-        flat = {
-            key: (json.dumps(val, sort_keys=True, allow_nan=False) if isinstance(val, dict) else val)
-            for key, val in record.items()
-        }
-        with self._lock:
-            needs_header = (
-                not self.reconciliation_csv_path.exists()
-                or self.reconciliation_csv_path.stat().st_size == 0
-            )
-            csv_row = pd.DataFrame([flat]).to_csv(index=False, header=needs_header)
-            safe_csv = redact_secrets(csv_row, self._secrets)
-            with self.reconciliation_csv_path.open("a", encoding="utf-8") as handle:
-                handle.write(safe_csv)
         return record

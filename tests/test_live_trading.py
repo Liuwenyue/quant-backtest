@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import replace
 import json
+import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import threading
 from urllib.parse import urlparse
 
 import pandas as pd
@@ -15,7 +15,14 @@ import pytest
 import requests
 
 from engine.breaker import CircuitBreaker
-from engine.constants import CAP_MULTIPLE, HOLD_BARS, ORIGINAL_BLACKOUT, STOP, TARGET, THRESH_FLOOR
+from engine.constants import (
+    CAP_MULTIPLE,
+    HOLD_BARS,
+    ORIGINAL_BLACKOUT,
+    STOP,
+    TARGET,
+    THRESH_FLOOR,
+)
 from engine.data import TRADES_BLACKOUT, TRADES_NO_BLACKOUT, load_bars, load_trades
 from engine.legacy import run_close_stops
 from live.__main__ import main as live_cli_main
@@ -25,6 +32,7 @@ from live.broker import (
     LiveTradingHostError,
     validate_live_trading_url,
 )
+from live.reconcile import build_live_reconciliation_row
 from live.risk import (
     KillSwitch,
     LiveConfirmation,
@@ -34,7 +42,6 @@ from live.risk import (
     parse_live_confirmation,
     resolve_live_breaker,
 )
-from live.reconcile import build_live_reconciliation_row
 from live.runner import LiveSession
 from paper.broker import (
     KEY_ENV_VAR,
@@ -429,7 +436,7 @@ def test_position_limits_fail_closed_and_block_share_and_notional_breaches(tmp_p
         )
         with pytest.raises(LiveGateError, match="max_shares"):
             projected_session.submit_signal(signal, qty=2, confirmation=_confirmation_for(signal, 2))
-        assert [req["method"] for req in state.requests] == ["GET"]
+        assert [req["path"] for req in state.requests] == ["/v2/orders", "/v2/positions"]
     finally:
         server.shutdown()
         server.server_close()
@@ -788,10 +795,123 @@ def test_live_reconciliation_and_client_order_id_validation(tmp_path):
                 limit_price="100.5",
             )
 
-        order = session.submit_signal(signal, qty=2, confirmation=conf, client_order_id="coid-001")
+        order = session.submit_signal(
+            signal, qty=2, confirmation=conf, client_order_id="coid-001"
+        )
         assert order["symbol"] == "NVDA"
         post_reqs = [req for req in state.requests if req["method"] == "POST"]
         assert post_reqs[-1]["body"]["client_order_id"] == "coid-001"
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def mock_entry(tmp_path):
+    from unittest.mock import Mock
+
+    client = _make_client("http://127.0.0.1:1")
+    client._request = Mock(side_effect=AssertionError("No HTTP in unit tests"))
+    client.list_orders = Mock(return_value=[])
+    client.list_positions = Mock(return_value=[])
+    client.submit_order = Mock(return_value={"id": "one", "status": "new"})
+    session = LiveSession(
+        client,
+        position_limits=_precommitted_limits(max_notional=1050),
+        log_dir=tmp_path,
+    )
+    signal = causal_signals_from_bars(_synthetic_iex_day(), symbol="NVDA")[0]
+
+    def send(qty, instance=session, **kwargs):
+        return instance.submit_signal(
+            signal, qty=qty, confirmation=_confirmation_for(signal, qty), **kwargs
+        )
+
+    return session, client, send
+
+
+def test_pending_concurrent_and_released(mock_entry, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    session, client, send = mock_entry
+    second = LiveSession(
+        client, position_limits=session.position_limits, log_dir=tmp_path
+    )
+    order = dict(
+        id="one", symbol="NVDA", side="buy", qty="6", filled_qty="0", status="new"
+    )
+    client.get_order = Mock(return_value=order)
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(send, 6, s) for s in (session, second)]
+    assert client.submit_order.call_count == 1
+    assert sum(isinstance(f.exception(), LiveGateError) for f in futures) == 1
+    order["status"] = "canceled"
+    assert send(6)["status"] == "new"
+
+
+def test_open_partial_and_opposing_orders(mock_entry):
+    session, client, send = mock_entry
+    client.list_orders.return_value = [
+        dict(
+            id="one",
+            symbol="NVDA",
+            side="buy",
+            qty="7",
+            filled_qty="2",
+            status="partially_filled",
+        ),
+        dict(
+            id="two", symbol="NVDA", side="sell", qty="6", filled_qty="0", status="new"
+        ),
+    ]
+    with pytest.raises(LiveGateError, match="max_shares"):
+        send(6)
+    assert send(5)["status"] == "new"
+
+
+def test_limit_and_market_price_guard(mock_entry):
+    session, client, send = mock_entry
+    with pytest.raises(LiveGateError, match="max_notional"):
+        send(10, order_type="limit", limit_price=110)
+    session.market_buffer = 0.10
+    with pytest.raises(LiveGateError, match="max_notional"):
+        send(10)
+    client.submit_order.assert_not_called()
+
+
+def test_partial_halt_and_pending_cancel(mock_entry, tmp_path):
+    session, client, send = mock_entry
+    client.cancel_all_orders = lambda: [
+        {"id": "one", "status": 200},
+        {"id": "two", "status": 500},
+    ]
+    client.list_orders.return_value = [dict(id="two", status="pending_cancel")]
+    with pytest.raises(LiveGateError, match="1 canceled"):
+        session.manual_halt(operator="ops", reason="test")
+    assert session.kill_switch.is_halted
+    log = json.loads((tmp_path / "events.jsonl").read_text().splitlines()[-1])
+    assert log["remaining_ids"] == ["two"] and log["canceled_count"] == 1
+
+
+def test_ambiguous_submit_retains_reservation(mock_entry):
+    from unittest.mock import Mock
+
+    session, client, send = mock_entry
+    client.submit_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        send(6, client_order_id="unknown")
+    client.order_by_client_id = Mock(
+        return_value=dict(
+            id="one",
+            client_order_id="unknown",
+            symbol="NVDA",
+            side="buy",
+            qty="6",
+            filled_qty="0",
+            status="new",
+        )
+    )
+    with pytest.raises(LiveGateError, match="max_shares"):
+        send(6)
+    assert client.submit_order.call_count == 1
