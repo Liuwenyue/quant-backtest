@@ -30,6 +30,8 @@ The standing design for the remaining work is in [docs/OPTIMIZATION_PLAN.md](doc
 
 [V12 regime filters, trend exits and 1R sensitivity](docs/fangfangtu-v12.md) · `python -m engine.fangfangtu_compare --v12 --panel history`
 
+[V12 replay parity and live risk controls](docs/fangfangtu-refactor.md)
+
 ## Run
 
 ```bash

@@ -30,6 +30,8 @@
 
 [V12 分行情判断二次入场、趋势退出与 1R 止盈对照](docs/fangfangtu-v12.md) · `python -m engine.fangfangtu_compare --v12 --panel history`
 
+[V12 重构复测、风险明细与实盘风控约束](docs/fangfangtu-refactor.md)
+
 ## 怎么跑
 
 ```bash
