@@ -1,4 +1,4 @@
-"""Paired week resampling and trade concentration for the V7–V12 comparisons."""
+"""Paired week resampling and trade concentration for the V7–V14 comparisons."""
 
 from __future__ import annotations
 
@@ -111,17 +111,24 @@ def commission_sensitivity(trades):
     return pd.DataFrame(rows)
 
 
-def matched_draws(pool, selected, draws=10000, seed=7):
-    """Diagnostic only. Random subsets of the unfiltered V9.4 list, no replacement."""
+def matched_daily(pool, selected, draws, seed, strata):
+    """Draw fixed numbers without replacement within each stratum."""
     rng = np.random.default_rng(seed)
     dates = pd.Index(sorted(pool.date.unique()))
     daily = np.zeros((draws, len(dates)))
-    for symbol, group in pool.groupby("symbol"):
-        n = int(selected.symbol.eq(symbol).sum())
+    if strata:
+        groups = pool.groupby(strata[0] if len(strata) == 1 else list(strata))
+        counts = selected.groupby(list(strata)).size()
+        batches = ((group, int(counts.get(key, 0))) for key, group in groups)
+    else:
+        batches = [(pool, len(selected))]
+    sampled = 0
+    for group, n in batches:
         if not n:
             continue
         if n > len(group):
             raise ValueError("Not enough trades for fixed-count comparison")
+        sampled += n
         order = rng.random((draws, len(group))).argsort(axis=1)[:, :n]
         cols = dates.get_indexer(group.date)[order]
         np.add.at(
@@ -129,7 +136,62 @@ def matched_draws(pool, selected, draws=10000, seed=7):
             (np.arange(draws)[:, None], cols),
             group.net.to_numpy()[order] / WEIGHT,
         )
+    if sampled != len(selected):
+        raise ValueError("Unmatched strata")
+    return daily
+
+
+def matched_draws(pool, selected, draws=10000, seed=7):
+    """Diagnostic only. Random subsets of the unfiltered V9.4 list, no replacement."""
+    daily = matched_daily(pool, selected, draws, seed, ("symbol",))
     return (1 + daily).prod(axis=1) - 1
+
+
+def matched_second_entries(
+    trades, *, strata=("symbol", "pattern"), draws=10000, seed=7
+):
+    """Measure the effect of thinning the same realized V14_both trades."""
+    keys = ["date", "symbol", "valid_from", "side", "pattern"]
+    tables = trade_tables(trades, ("V14_both", "V14"), keys)
+    pool, selected = tables["V14_both"], tables["V14"]
+    result = {
+        "pool": len(pool),
+        "selected": len(selected),
+        "strata": "+".join(strata) or "count",
+        "draws": draws,
+        "seed": seed,
+    }
+    if selected.empty:
+        return dict(result, draws=0)
+    if not selected.index.isin(pool.index).all():
+        raise ValueError("V14 fills are not a subset of V14_both")
+    fields = ["entry_time", "entry", "fraction", "exit_time", "exit", "reason", "net"]
+    pd.testing.assert_frame_equal(
+        pool.loc[selected.index, fields], selected[fields], check_exact=True
+    )
+    pool, selected = pool.reset_index(), selected.reset_index()
+    actual = (
+        selected.groupby("date")
+        .net.sum()
+        .reindex(sorted(pool.date.unique()), fill_value=0)
+        / WEIGHT
+    )
+    daily = matched_daily(pool, selected, draws, seed, strata)
+    paths = np.vstack([actual.to_numpy(), daily])
+    nav = np.column_stack([np.ones(draws + 1), np.cumprod(1 + paths, axis=1)])
+    dd = (1 - nav / np.maximum.accumulate(nav, axis=1)).max(axis=1)
+    net = nav[:, -1] - 1
+    for metric, values in (("net", net), ("dd", dd)):
+        result[metric] = values[0]
+        for q, value in zip(
+            ("p025", "median", "p975"),
+            np.quantile(values[1:], [0.025, 0.5, 0.975]),
+            strict=True,
+        ):
+            result[f"{metric}_{q}"] = value
+    result["net_at_least_actual"] = np.mean(net[1:] >= net[0] - 1e-12)
+    result["dd_at_most_actual"] = np.mean(dd[1:] <= dd[0] + 1e-12)
+    return result
 
 
 def dynamic_diagnostics(t, curves, keys, panel, out):
@@ -426,6 +488,41 @@ def adaptive_diagnostics(t, curves, paths, keys, panel, out):
     print(panel, "audited entries", len(paired))
 
 
+def course_diagnostics(trades, curves, decisions, panel, out, version="V13"):
+    main = trades[trades.version == version]
+    weeks, (low, high) = paired_weeks(curves, versions=("V12.3", version))
+    result = dict(
+        panel=panel,
+        trades=len(main),
+        weeks=weeks,
+        paired_low=low,
+        paired_high=high,
+        **concentration(main, "portfolio"),
+    )
+    if version == "V15":
+        _, (v14_low, v14_high) = paired_weeks(curves, versions=("V14", "V15"))
+        _, (bias_low, bias_high) = paired_weeks(
+            curves, versions=("V14_bias", "V15_bias")
+        )
+        result.update(
+            vs_v14_low=v14_low,
+            vs_v14_high=v14_high,
+            bias_low=bias_low,
+            bias_high=bias_high,
+        )
+    pd.DataFrame([result]).to_csv(out / f"{panel}_diagnostics.csv", index=False)
+    if version in ("V14", "V15"):
+        decisions = decisions[decisions.pattern.isin(("strict_second", "pullback_2"))]
+    counts = decisions.groupby("pattern").agg(
+        candidates=("decision", "size"),
+        eligible=("decision", lambda s: s.eq("eligible").sum()),
+        submitted=(version + "_status", "count"),
+        filled=(version + "_status", lambda s: s.eq("filled").sum()),
+    )
+    counts.to_csv(out / f"{panel}_patterns.csv")
+    return result
+
+
 def diagnostics(panel, out):
     with stage(out, panel, "diagnostics") as (folder, batch):
         return _diagnose(panel, out, folder, batch["versions"])
@@ -437,6 +534,16 @@ def _diagnose(panel, source, out, versions):
 
     t = read("trades")
     keys = ["date", "symbol", "side", "valid_from"]
+    if "V15" in versions:
+        return course_diagnostics(
+            t, read("curves"), read("decisions"), panel, out, "V15"
+        )
+    if "V14" in versions:
+        return course_diagnostics(
+            t, read("curves"), read("decisions"), panel, out, "V14"
+        )
+    if "V13" in versions:
+        return course_diagnostics(t, read("curves"), read("decisions"), panel, out)
     if "V12.3" in versions:
         return adaptive_diagnostics(
             t, read("curves"), read("excursions"), keys, panel, out
@@ -489,6 +596,7 @@ if __name__ == "__main__":
             "recent",
             "both",
             "validation",
+            "extra",
             "bridge",
             "november",
             "early_nov",

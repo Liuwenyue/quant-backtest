@@ -124,6 +124,7 @@ def _build_order_payload(
     order_type: str = "market",
     time_in_force: str = "day",
     limit_price: float | None = None,
+    stop_price: float | None = None,
     client_order_id: str | None = None,
 ) -> dict[str, object]:
     sym = str(symbol).strip().upper()
@@ -133,8 +134,8 @@ def _build_order_payload(
         raise ValueError("side must be 'buy' or 'sell'")
     if isinstance(qty, bool) or not isinstance(qty, (int, float)) or not math.isfinite(float(qty)) or float(qty) <= 0:
         raise ValueError("qty must be a positive finite number")
-    if order_type not in ("market", "limit"):
-        raise ValueError("order_type must be 'market' or 'limit'")
+    if order_type not in ("market", "limit", "stop"):
+        raise ValueError("order_type must be 'market', 'limit', or 'stop'")
     if time_in_force not in ("day", "ioc", "gtc"):
         raise ValueError("time_in_force must be 'day', 'ioc', or 'gtc'")
     payload: dict[str, object] = {
@@ -156,6 +157,18 @@ def _build_order_payload(
         payload["limit_price"] = str(float(limit_price))
     elif limit_price is not None:
         raise ValueError("limit_price is only valid for limit orders")
+    if order_type == "stop":
+        if (
+            stop_price is None
+            or isinstance(stop_price, bool)
+            or not isinstance(stop_price, (int, float))
+            or not math.isfinite(float(stop_price))
+            or float(stop_price) <= 0
+        ):
+            raise ValueError("stop_price must be positive for stop orders")
+        payload["stop_price"] = str(float(stop_price))
+    elif stop_price is not None:
+        raise ValueError("stop_price is only valid for stop orders")
     if client_order_id is not None:
         payload["client_order_id"] = _validate_order_id(client_order_id, field="client_order_id")
     return payload
@@ -346,6 +359,7 @@ class AlpacaPaperClient:
         order_type: str = "market",
         time_in_force: str = "day",
         limit_price: float | None = None,
+        stop_price: float | None = None,
         client_order_id: str | None = None,
     ) -> dict:
         payload = _build_order_payload(
@@ -355,6 +369,7 @@ class AlpacaPaperClient:
             order_type=order_type,
             time_in_force=time_in_force,
             limit_price=limit_price,
+            stop_price=stop_price,
             client_order_id=client_order_id,
         )
         data = self._request("POST", self.trading_url, "/v2/orders", json_body=payload)

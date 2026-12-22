@@ -3,11 +3,18 @@
 from dataclasses import dataclass
 
 from engine import fangfangtu_v12 as v12
-from engine.constants import TICK_SIZE
+from engine.constants import COST_PER_SIDE, TICK_SIZE
 from engine.costs import net_of_commission
 from engine.fangfangtu_patterns import CENT, SCALE, outside
 from engine.fangfangtu_timing import good_signal, oriented_trigger, protective_stop
 from engine.stress import adverse_gross
+
+
+def fee_breakeven(entry):
+    """First oriented cent at or above entry covering round-trip commission."""
+    fee_bps = round(2 * COST_PER_SIDE * SCALE)
+    cents = (abs(entry) * fee_bps + SCALE * CENT - 1) // (SCALE * CENT)
+    return entry + cents * CENT
 
 
 @dataclass(frozen=True)
@@ -61,36 +68,81 @@ def manage(
     patient=False,
     fixed=False,
     ema=None,
+    wide_stop=False,
+    be_1r=False,
+    ar_stop=False,
+    unify_swing=False,
+    ema_runner=False,
+    fee_be=False,
+    full_runner=False,
 ):
     """Return up to two (minute, raw fill, reason) legs in chronological order."""
     legs = []
     initial = first // 5
     trail = None
+    ar_level = None
+    be_armed = False
+    be_level = fee_breakeven(entry) if fee_be else entry
+    floor_stop = structure
+    if wide_stop:
+        ch_init = channel[initial][0 if side == 1 else 1]
+        if not structure or side * (ch_init - structure) < 0:
+            floor_stop = ch_init
+    init_raw, _ = protective_stop(channel[initial], side, floor_stop)
+    init_risk = entry - side * init_raw
     for m in range(first, len(tape)):
         action = None
         i = m // 5
         if m == first or m % 5 == 0:
-            raw, reason = protective_stop(channel[i], side, structure)
+            raw, reason = protective_stop(channel[i], side, floor_stop)
+            if wide_stop and reason == "structure" and floor_stop != structure:
+                reason = "wide_stop"
             stop = side * raw
+            if i > initial:
+                if (
+                    be_1r
+                    and not be_armed
+                    and bars[i - 1].oriented(side).c >= entry + init_risk
+                ):
+                    be_armed = True
+                if ar_stop and ar_level is None and i >= initial + 2:
+                    a, b = (bar.oriented(side) for bar in bars[i - 2 : i])
+                    if b.c > a.c > entry and good_signal(a, 1) and good_signal(b, 1):
+                        floor = min(bar.oriented(side).l for bar in bars[initial:i])
+                        ar_level = outside(floor, -1)
             if rolling and i > initial:
                 action = rolling.update(
                     bars[i - 12 : i], side, entry, plan.full, i, initial
                 )
-                if (
-                    patient
-                    and rolling.touched is None
-                    and i >= initial + 2
-                    and action in (None, "failed_entry")
-                ):
-                    action = "lost_ema" if v12.lost_ema(bars[:i], side, ema) else None
-                if runner and legs and not action:
-                    last = bars[i - 1].oriented(side)
-                    if (
-                        rolling.touched is None
-                        and last.c < plan.half
-                        and good_signal(last, -1)
+                in_runner = bool(legs) or rolling.touched is not None
+                if ema_runner and in_runner:
+                    if action in (
+                        "weak_follow",
+                        "failed_level",
+                        "lost_level",
+                        "failed_entry",
                     ):
-                        action = "lost_midpoint"
+                        action = None
+                    if action is None and v12.lost_ema(bars[:i], side, ema):
+                        action = "lost_ema"
+                else:
+                    if (
+                        patient
+                        and rolling.touched is None
+                        and i >= initial + 2
+                        and action in (None, "failed_entry")
+                    ):
+                        action = (
+                            "lost_ema" if v12.lost_ema(bars[:i], side, ema) else None
+                        )
+                    if runner and legs and not action:
+                        last = bars[i - 1].oriented(side)
+                        if (
+                            rolling.touched is None
+                            and last.c < plan.half
+                            and good_signal(last, -1)
+                        ):
+                            action = "lost_midpoint"
             if (
                 plan.trail or (rolling and rolling.trail) or (runner and legs)
             ) and i >= initial + 3:
@@ -98,10 +150,12 @@ def manage(
                 if b.l < min(a.l, c.l) and c.c > b.h:
                     candidate = outside(b.l, -1)
                     trail = candidate if trail is None else max(trail, candidate)
+            if ar_level is not None and ar_level > stop:
+                stop, reason = ar_level, "actual_risk"
             if trail is not None and trail > stop:
                 stop, reason = trail, "swing_stop"
-            if legs and entry > stop:
-                stop, reason = entry, "breakeven"
+            if (legs or be_armed) and be_level > stop:
+                stop, reason = be_level, "breakeven"
         op, h, l, c = tape[m]
         path = [side * p for p in ((op, h, l, c) if high_first else (op, l, h, c))]
         if m == first:
@@ -112,6 +166,7 @@ def manage(
         if (
             early
             and not (patient and rolling and rolling.touched is None)
+            and not (full_runner and rolling and rolling.touched is not None)
             and m == 5 * (initial + 2)
             and all(side * b.c < entry for b in bars[initial : initial + 2])
         ):
@@ -126,18 +181,26 @@ def manage(
                 and (x > plan.half if cross else x >= plan.half)
             ):
                 legs.append((m, side * plan.half, "midpoint"))
-                if entry > stop:
-                    stop, reason = entry, "breakeven"
+                if be_level > stop:
+                    stop, reason = be_level, "breakeven"
             if plan.full is not None and (x > plan.full if cross else x >= plan.full):
                 if fixed:
                     return [(m, side * plan.full, "one_r")]
-                if rolling and rolling.stage >= 2 and plan.kind != "scalp":
+                if (
+                    rolling
+                    and rolling.stage >= 2
+                    and (plan.kind != "scalp" or unify_swing)
+                ):
                     if rolling.touched is None:
                         rolling.touched = i
-                        if rolling.stage >= 3 and not legs:
+                        if full_runner:
+                            be_armed = True
+                            if be_level > stop:
+                                stop, reason = be_level, "breakeven"
+                        elif rolling.stage >= 3 and not legs:
                             legs.append((m, side * plan.full, "level_half"))
-                            if entry > stop:
-                                stop, reason = entry, "breakeven"
+                            if be_level > stop:
+                                stop, reason = be_level, "breakeven"
                     continue
                 return [
                     *legs,

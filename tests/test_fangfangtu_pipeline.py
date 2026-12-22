@@ -80,3 +80,36 @@ def test_replay_invalidates_diagnosis(flat):
     assert json.loads(stamp.read_text())["run_id"] != old
     with pytest.raises(ValueError, match="audit"):
         diagnostics("recent", flat)
+
+
+def test_v13_no_signals_and_report_integrity(tmp_path, monkeypatch):
+    from engine import fangfangtu_report as report
+
+    calendar = grid("2026-11-02", "2026-11-02")
+    bars = pd.DataFrame(
+        100.0,
+        index=next(iter(calendar.values())),
+        columns=["open", "high", "low", "close"],
+    )
+
+    def panel(*_args):
+        return [(s, bars) for s in DEFAULT_SYMBOLS], calendar, {}
+
+    monkeypatch.setattr(compare, "load_panel", panel)
+    monkeypatch.setattr(audit, "load_panel", panel)
+    monkeypatch.setattr(report, "PANELS", ("recent",))
+    compare.run("recent", tmp_path, tmp_path, course=True)
+    audit.audit("recent", tmp_path, tmp_path)
+    diagnostics("recent", tmp_path)
+    report.report(tmp_path, tmp_path)
+    summary = pd.read_csv(tmp_path / "v13_summary.csv")
+    assert set(summary.version) == set(SUITES["v13"])
+    assert summary.net.eq(0).all() and summary.trades.eq(0).all()
+    assert pd.read_csv(tmp_path / "v13_patterns.csv").empty
+    monkeypatch.setattr(report, "PANELS", ("recent", "recent"))
+    with pytest.raises(ValueError, match="Overlapping"):
+        report.report(tmp_path, tmp_path)
+    path = tmp_path / "recent_patterns.csv"
+    path.write_text(path.read_text() + " ")
+    with pytest.raises(ValueError, match="modified"):
+        report.load_verified(tmp_path, "recent")

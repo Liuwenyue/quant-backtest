@@ -13,6 +13,7 @@ from engine.fangfangtu_batch import stage
 from engine.fangfangtu_compare import load_panel, session_rows
 from engine.fangfangtu_expand import PRICE, SPLITS
 from engine.fangfangtu_metrics_audit import risk_table, verify_metrics
+from engine.fangfangtu_registry import COURSE_STEPS
 from engine.fangfangtu_screen_audit import classify, verify_context
 
 
@@ -29,8 +30,10 @@ def verify_order(r, tape, clock, *, low_first=False):
     assert price == side * round(r.entry_stop * 10000)
     stop = side * round(r.initial_stop * 10000)
     channel = (ceil(min(lows[start - 50 : start]) / 100) - 1) * 100
+    strict_second = getattr(r, "pattern", None) == "strict_second"
     if (
-        r.version.startswith(("V6", "V7", "V8", "V9", "V10", "V11", "V12"))
+        strict_second
+        or r.version.startswith(("V6", "V7", "V8", "V9", "V10", "V11", "V12"))
         or r.version == "V4"
     ):
         first, fail = clock[r.first_bar], clock[r.failure_bar]
@@ -44,12 +47,23 @@ def verify_order(r, tape, clock, *, low_first=False):
         assert all(lows[first + 5 : fail] >= first_low)
         for k in range(fail + 5, start, 5):
             assert max(highs[k : k + 5]) < (ceil(max(highs[k - 5 : k]) / 100) + 1) * 100
-    if r.version.startswith(("V6", "V7", "V8", "V9", "V10", "V11", "V12")):
+    if r.version.startswith(
+        ("V6", "V7", "V8", "V9", "V10", "V11", "V12", "V13", "V14", "V15")
+    ):
         structure = round(r.structure_stop * 10000) * side
-        assert structure < min(lows[first - 5 : start])
-        assert stop == max(channel, structure)
+        if r.version.startswith(("V13", "V14", "V15")) and not strict_second:
+            assert pd.isna(r.first_bar) and pd.isna(r.failure_bar)
+            assert structure < min(lows[start - 5 : start])
+        else:
+            assert structure < min(lows[first - 5 : start])
+        if r.version == "V15_wide":
+            assert stop == min(channel, structure)
+            risk_stop = stop
+        else:
+            assert stop == max(channel, structure)
+            risk_stop = structure
         if r.version != "V6_stop":
-            risk = (price - structure + 200) / abs(price) + 0.0006
+            risk = (price - risk_stop + 200) / abs(price) + 0.0006
             assert isclose(r.fraction, min(1, 0.005 / risk))
     else:
         assert stop == channel
@@ -106,6 +120,60 @@ def verify_exit(r, tape, clock, *, low_first=False):
     assert round(r.exit * 10000) == tape[-1, 3]
 
 
+def verify_confirmation(r, path, clock, first, first_vertex, entry):
+    """Check post-fill diagnostics with minute vertices up to the last full block."""
+    last = clock[r.exit_time]
+    for end in range(first // 5 * 5 + 10, last + 1, 5):
+        a, b = path[end - 10 : end - 5], path[end - 5 : end]
+        if not b[-1, 3] > a[-1, 3] > entry:
+            continue
+        if all(
+            bar[-1, 3] > bar[0, 0] and 3 * bar[-1, 3] >= 2 * bar.max() + bar.min()
+            for bar in (a, b)
+        ):
+            worst = path[first:end].ravel()[first_vertex:].min()
+            assert clock[r.risk_confirmed_at] == end
+            assert isclose(
+                r.confirmed_risk, max(0, entry - worst) / 10000, abs_tol=1e-12
+            )
+            return
+    assert pd.isna(r.risk_confirmed_at) and pd.isna(r.confirmed_risk)
+
+
+def course_eligible(row, version):
+    """Independent check for both alternate fills and primary order availability."""
+    if row.decision != "eligible":
+        return False
+    if version in COURSE_STEPS:
+        return row.step <= COURSE_STEPS[version] and not (
+            version == "V13_no_follow" and row.pattern == "follow"
+        )
+    if version == "V14_pullback":
+        return row.pattern == "pullback_2"
+    if row.pattern not in ("strict_second", "pullback_2"):
+        return False
+    if version == "V14_both":
+        return True
+    sign = 1 if row.side == "long" else -1
+    if row.always_in != sign:
+        return False
+    if version in ("V14_bias", "V15_bias"):
+        return True
+    assert version in (
+        "V14",
+        "V14_cross",
+        "V15_wide",
+        "V15_be1r",
+        "V15.1",
+        "V15.2",
+        "V15.3",
+        "V15.4",
+        "V15",
+        "V15_cross",
+    )
+    return row.dir15 in (0, sign) and row.dir60 in (0, sign)
+
+
 def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
     """Rebuild resting limits and all actual fills from the minute export."""
     sign = 1 if r.side == "long" else -1
@@ -118,7 +186,7 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
     prior = q[start - 65 : start - 5]
     half = full = None
     kind = screen.regime
-    if r.version.startswith(("V10", "V11", "V12")):
+    if r.version.startswith(("V10", "V11", "V12", "V13", "V14", "V15")):
         for key in (
             "open_bias",
             "dir15",
@@ -155,7 +223,17 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
     ):
         for key in ("setup_context", "trend_ok", "reversal_ok"):
             assert getattr(r, key) == getattr(screen, key)
-    if r.version in ("V10.5", "V10_cross"):
+    course = r.version.startswith(("V13", "V14", "V15"))
+    if hasattr(screen, "step"):
+        assert screen.side == r.side and course_eligible(screen, r.version)
+        assert r.pattern == screen.pattern and r.setup_context == screen.setup_context
+        assert r.regime == screen.regime and r.structure_stop == screen.structure_stop
+    if course and screen.step:
+        kind = "swing" if screen.setup_context == "trend" else "scalp"
+        full = sign * round(screen.objective * 10000)
+        if full <= entry:
+            kind, full = "gap", None
+    elif r.version in ("V10.5", "V10_cross"):
         kind = screen.style
         if kind == "scalp":
             full = sign * round(screen.target * 10000) // 100 * 100
@@ -201,18 +279,55 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
         "V11_cross",
         "V12_cross",
         "V12_1R_cross",
+        "V13_cross",
+        "V14_cross",
+        "V15_cross",
     )
     patient = (
         fixed or r.version in ("V12.3", "V12_exit", "V12_cross")
     ) and screen.setup_context == "trend"
+    if course:
+        patient = screen.setup_context == "trend" and (
+            screen.step != 0 or screen.regime != "broad"
+        )
     runner = r.version in ("V11.6", "V11_only6", "V11_cross")
     stage = (
         5
-        if r.version == "V9_cross" or r.version.startswith(("V10", "V11", "V12"))
+        if r.version == "V9_cross"
+        or r.version.startswith(("V10", "V11", "V12", "V13", "V14", "V15"))
         else int(r.version[-1])
         if r.version.startswith("V9.")
         else 0
     )
+    wide_stop = r.version == "V15_wide"
+    be_1r = r.version == "V15_be1r"
+    ar_stop = r.version in (
+        "V15.1",
+        "V15.2",
+        "V15.3",
+        "V15.4",
+        "V15",
+        "V15_cross",
+        "V15_bias",
+    )
+    unify_swing = r.version in (
+        "V15.2",
+        "V15.3",
+        "V15.4",
+        "V15",
+        "V15_cross",
+        "V15_bias",
+    )
+    ema_runner = r.version in ("V15.3", "V15.4", "V15", "V15_cross", "V15_bias")
+    fee_be = r.version in ("V15_be1r", "V15.4", "V15", "V15_cross", "V15_bias")
+    full_runner = r.version in ("V15", "V15_cross", "V15_bias")
+    be_level = entry + ((abs(entry) * 6 + 999999) // 1000000) * 100 if fee_be else entry
+    init_channel = (ceil(min(q[start - 50 : start, lo]) / 100) - 1) * 100
+    floor_stop = min(init_channel, structure) if wide_stop else structure
+    base_reason = "wide_stop" if wide_stop and floor_stop != structure else "structure"
+    init_risk = entry - max(floor_stop, init_channel)
+    ar_level = None
+    be_armed = False
     touched = confirmed = None
     half_px = half
     half_reason = None
@@ -221,6 +336,8 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
     trigger = sign * round(r.entry_stop * 10000)
     path = q[:, [0, 2, 1, 3]] if low_first else q
     first_vertex = next(k for k, x in enumerate(path[first]) if x >= trigger)
+    if hasattr(screen, "step"):
+        verify_confirmation(r, path, clock, first, first_vertex, entry)
     marks = [entry]
 
     def mark(value):
@@ -232,8 +349,19 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
         action = None
         if m == first or block == m:
             channel = (ceil(min(q[block - 50 : block, lo]) / 100) - 1) * 100
-            levels = [(structure, "structure"), (channel, "channel")]
+            levels = [(floor_stop, base_reason), (channel, "channel")]
             trend = False
+            if block > start:
+                if be_1r and not be_armed and q[block - 1, 3] >= entry + init_risk:
+                    be_armed = True
+                if ar_stop and ar_level is None and block >= start + 10:
+                    a_bar, b_bar = q[block - 10 : block - 5], q[block - 5 : block]
+                    if b_bar[-1, 3] > a_bar[-1, 3] > entry and all(
+                        bar[-1, 3] > bar[0, 0]
+                        and 3 * bar[-1, 3] >= 2 * max(bar[:, hi]) + min(bar[:, lo])
+                        for bar in (a_bar, b_bar)
+                    ):
+                        ar_level = ((min(q[start:block, lo]) - 1) // 100) * 100
             if stage and block > start:
                 values = tape[block - 60 : block].reshape(12, 5, 4)
                 rolling, direction = classify(
@@ -283,16 +411,31 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
                         and 3 * y <= max(recent[:, hi]) + 2 * min(recent[:, lo])
                     ):
                         action = "lost_midpoint"
-                    if (
-                        patient
-                        and touched is None
-                        and block >= start + 10
-                        and action in (None, "failed_entry")
+                in_runner = taken is not None or touched is not None
+                if ema_runner and in_runner:
+                    if action in (
+                        "weak_follow",
+                        "failed_level",
+                        "lost_level",
+                        "failed_entry",
                     ):
+                        action = None
+                    if action is None:
                         closes = pd.Series(q[4:block:5, 3])
                         means = closes.ewm(span=20, adjust=False).mean()
                         below = (closes < means) & (closes < q[:block:5, 0])
-                        action = "lost_ema" if below.iloc[-2:].all() else None
+                        if below.iloc[-2:].all():
+                            action = "lost_ema"
+                elif (
+                    patient
+                    and touched is None
+                    and block >= start + 10
+                    and action in (None, "failed_entry")
+                ):
+                    closes = pd.Series(q[4:block:5, 3])
+                    means = closes.ewm(span=20, adjust=False).mean()
+                    below = (closes < means) & (closes < q[:block:5, 0])
+                    action = "lost_ema" if below.iloc[-2:].all() else None
             if (
                 trend
                 or (runner and taken is not None)
@@ -305,20 +448,23 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
                 ] > max(center[:, hi]):
                     update = ((pivot - 1) // 100) * 100
                     swing = update if swing is None else max(swing, update)
+            if ar_level is not None:
+                levels.append((ar_level, "actual_risk"))
             if swing is not None:
                 levels.append((swing, "swing_stop"))
             stop, cause = max(levels, key=lambda x: x[0])
         early = (
             r.version != "V8_target"
             and not (patient and touched is None)
+            and not (full_runner and touched is not None)
             and m == start + 10
             and max(q[start + 4, 3], q[start + 9, 3]) < entry
         )
         for j, p in enumerate(path[m]):
             if m == first and j < first_vertex:
                 continue
-            if taken is not None and entry > stop:
-                stop, cause = entry, "breakeven"
+            if (taken is not None or be_armed) and be_level > stop:
+                stop, cause = be_level, "breakeven"
             if p <= stop:
                 px, reason = (p if j == 0 else stop), cause
                 break
@@ -333,12 +479,14 @@ def verify_managed_exit(r, tape, clock, screen, *, low_first=False):
                 if fixed:
                     px, reason = full, "one_r"
                     break
-                if stage < 2 or kind == "scalp":
+                if stage < 2 or (kind == "scalp" and not unify_swing):
                     px, reason = full, "measured" if kind == "breakout" else "target"
                     break
                 if touched is None:
                     touched = block
-                    if stage >= 3 and taken is None:
+                    if full_runner:
+                        be_armed = True
+                    elif stage >= 3 and taken is None:
                         mark(full)
                         taken, half_px, half_reason = m, full, "level_half"
             mark(p)
@@ -389,6 +537,8 @@ def verify_availability(screens, trades, versions):
         for row in selected.sort_values(["symbol", "date", "valid_from"]).itertuples():
             key = row.symbol, row.date
             eligible = row.decision in ("eligible", "in_position")
+            if "V13" in versions or "V15" in versions:
+                eligible = course_eligible(row, v)
             if v in ("V8_cost", "V9.5", "V9_cross"):
                 eligible = eligible and row.cost_ok
             if v.startswith("V10"):
@@ -450,7 +600,7 @@ def _audit(panel, cache, out, folder, batch):
     stats = pd.read_csv(out / f"{panel}_summary.csv")
     alternate = {}
     daily = pd.read_csv(out / f"{panel}_daily.csv")
-    if batch["mode"] == "v12":
+    if batch["mode"] in ("v12", "v13", "v14", "v15"):
         low = pd.read_csv(out / f"{panel}_low_first.csv")
         index = pd.MultiIndex.from_frame(daily[["version", "symbol", "date"]])
         totals = low.groupby(["version", "symbol", "date"]).net.sum()
@@ -467,21 +617,31 @@ def _audit(panel, cache, out, folder, batch):
     timed = trades[~trades.version.isin(["V1", "V2"])]
     exits = timed.groupby(["symbol", "date"]).indices
     screens = None
-    if "V7" in set(stats.version):
+    course = batch["mode"] in ("v13", "v14", "v15")
+    if course or "V7" in set(stats.version):
         screens = pd.read_csv(out / f"{panel}_decisions.csv")
-        if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
+        if set(stats.version).intersection(
+            ("V8", "V10.5", "V11.6", "V13", "V14", "V15")
+        ):
             verify_availability(screens, trades, stats.version.unique())
         screen_days = screens.groupby(["symbol", "date"]).indices
         keys = ["symbol", "date", "valid_from", "side", "entry_stop", "initial_stop"]
+        if course:
+            keys.extend(["pattern", "structure_stop"])
         for version in stats.version.unique():
             status = version + "_status"
             submitted = screens[screens[status].notna()].rename(
                 columns={status: "status"}
             )
             expected = orders[orders.version == version]
+            cols = (
+                [k for k in keys if k != "initial_stop"]
+                if version == "V15_wide"
+                else keys
+            )
             pd.testing.assert_frame_equal(
-                submitted[[*keys, "status"]].reset_index(drop=True),
-                expected[[*keys, "status"]].reset_index(drop=True),
+                submitted[[*cols, "status"]].reset_index(drop=True),
+                expected[[*cols, "status"]].reset_index(drop=True),
                 check_dtype=False,
             )
     trade_fields = [
@@ -548,9 +708,11 @@ def _audit(panel, cache, out, folder, batch):
                 verify_order(r, tape, clock)
                 checked += 1
             for r in timed.iloc[exits.get((symbol, day), [])].itertuples():
-                if r.version.startswith(("V8", "V9", "V10", "V11", "V12")):
+                if r.version.startswith(
+                    ("V8", "V9", "V10", "V11", "V12", "V13", "V14", "V15")
+                ):
                     path = verify_managed_exit(r, tape, clock, references[r.valid_from])
-                    if r.version.startswith("V12") or (
+                    if r.version.startswith(("V12", "V13", "V14", "V15")) or (
                         r.version == "V11_only4" and "V12.3" in set(stats.version)
                     ):
                         excursions.append(
@@ -560,7 +722,9 @@ def _audit(panel, cache, out, folder, batch):
                     verify_exit(r, tape, clock)
                 closed += 1
     if "V12.3" in set(stats.version):
-        expected = trades.version.str.startswith("V12") | trades.version.eq("V11_only4")
+        expected = trades.version.str.startswith(
+            ("V12", "V13", "V14", "V15")
+        ) | trades.version.eq("V11_only4")
         assert len(excursions) == expected.sum()
         columns = [*trade_fields, "mfe_r", "mae_r", "gross_r", "net_r", "giveback_r"]
         pd.DataFrame(excursions, columns=columns).to_csv(
@@ -585,7 +749,7 @@ def _audit(panel, cache, out, folder, batch):
     filled = orders[orders.status == "filled"].rename(
         columns={"event_time": "entry_time", "fill": "entry"}
     )
-    if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
+    if set(stats.version).intersection(("V8", "V10.5", "V11.6", "V13", "V14", "V15")):
         keys.extend(
             [
                 "valid_from",
@@ -595,6 +759,8 @@ def _audit(panel, cache, out, folder, batch):
                 "structure_stop",
             ]
         )
+    if course:
+        keys.append("pattern")
     pd.testing.assert_frame_equal(
         filled[keys].reset_index(drop=True), timed[keys].reset_index(drop=True)
     )
@@ -604,7 +770,7 @@ def _audit(panel, cache, out, folder, batch):
     sides = np.where(trades.side == "long", 1, -1)
     net = ((trades.exit / trades.entry - 1) * sides - 0.0006) * trades.fraction
     np.testing.assert_allclose(net, trades.net, rtol=0, atol=1e-12)
-    if set(stats.version).intersection(("V8", "V10.5", "V11.6")):
+    if set(stats.version).intersection(("V8", "V10.5", "V11.6", "V13", "V14", "V15")):
         gross = (trades.exit / trades.entry - 1) * sides * trades.fraction
         tick = (
             (trades.exit - sides * 0.01) / (trades.entry + sides * 0.01) - 1
@@ -622,8 +788,19 @@ def _audit(panel, cache, out, folder, batch):
         batch["versions"],
         sessions,
     )
-    if batch["mode"] == "v12":
-        risk_table(trades).to_csv(folder / f"{panel}_risk.csv", index=False)
+    if batch["mode"] in ("v12", "v13", "v14", "v15"):
+        risk = risk_table(trades)
+        if course:
+            risk.rename(
+                columns={
+                    "actual_risk": "initial_fill_risk",
+                    "actual_risk_fraction": "initial_fill_risk_fraction",
+                },
+                inplace=True,
+            )
+            for field in ("pattern", "confirmed_risk", "risk_confirmed_at"):
+                risk[field] = trades[field]
+        risk.to_csv(folder / f"{panel}_risk.csv", index=False)
     print(
         panel,
         "orders",
@@ -649,6 +826,7 @@ if __name__ == "__main__":
             "recent",
             "both",
             "validation",
+            "extra",
             "bridge",
             "november",
             "early_nov",

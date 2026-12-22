@@ -125,18 +125,29 @@ def protective_stop(channel, side, structure):
     return level, "channel"
 
 
-def submit(version, order, channel, bars, tape, times, i, high_first):
+def submit(
+    version, order, channel, bars, tape, times, i, high_first, *, wide_stop=False
+):
     """Freeze the size and protection before matching a single order."""
     start = i * 5
     keep = version == "V6_keep"
     side = order.side
     structure = order.stop if version.startswith("V6") else 0
-    stop, _ = protective_stop(channel[i], side, structure)
+    if wide_stop:
+        level_ch = channel[i][0 if side == 1 else 1]
+        stop = (
+            level_ch
+            if not structure or side * (level_ch - structure) < 0
+            else structure
+        )
+    else:
+        stop, _ = protective_stop(channel[i], side, structure)
     extreme = bars[i - 1].h if side == 1 else bars[i - 1].l
     level = trigger(extreme, side)
     reference = level / SCALE
+    risk_stop = stop if wide_stop else structure
     fraction = (
-        size(reference, structure / SCALE)
+        size(reference, risk_stop / SCALE)
         if version in ("V6", "V6_good", "V6_keep")
         else 1.0
     )

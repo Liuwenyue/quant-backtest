@@ -100,7 +100,10 @@ def risk_table(trades):
         )
         .copy()
     )
-    planned = (table.planned_entry - table.structure_stop).abs()
+    planned_stop = np.where(
+        table.version.eq("V15_wide"), table.effective_stop, table.structure_stop
+    )
+    planned = (table.planned_entry - planned_stop).abs()
     actual = (table.actual_entry - table.effective_stop).abs()
     table["planned_risk"] = planned
     table["actual_risk"] = actual

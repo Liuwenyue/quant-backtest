@@ -10,6 +10,7 @@ import pandas as pd
 
 from engine import fangfangtu_context as background
 from engine import fangfangtu_exits
+from engine import fangfangtu_v13 as v13
 from engine.calendar import nyse
 from engine.fangfangtu import DEFAULT_SYMBOLS
 from engine.fangfangtu_batch import stage
@@ -36,6 +37,7 @@ def evaluate(
     calendar,
     *,
     low_trades=None,
+    sparse=False,
     journal=None,
     decisions=None,
     exits=False,
@@ -43,9 +45,19 @@ def evaluate(
     multi=False,
     quality=False,
     adaptive=False,
+    course=False,
+    second=False,
+    manage_exits=False,
 ):
+    second = second or manage_exits
+    course = course or second
+    adaptive = adaptive or course
     quality = quality or adaptive
     multi = multi or quality
+    if course and decisions is None:
+        decisions = []
+    if course and journal is None:
+        journal = []
     if decisions is not None and journal is None:
         raise ValueError("context mode requires a journal")
     versions = SUITES[
@@ -57,6 +69,9 @@ def evaluate(
             multi=multi,
             quality=quality,
             adaptive=adaptive,
+            course=course,
+            second=second,
+            manage_exits=manage_exits,
         )
     ]
     days = []
@@ -94,6 +109,9 @@ def evaluate(
                             multi=multi,
                             quality=quality,
                             adaptive=adaptive,
+                            course=course,
+                            second=second,
+                            manage_exits=manage_exits,
                         )
                     else:
                         result = background.replay(rows, levels)
@@ -123,12 +141,12 @@ def evaluate(
                         "ambiguous": ambiguous.get(v, 0),
                     }
                 )
-        if valid_count < 0.9 * len(calendar):
+        if not valid_count or (not sparse and valid_count < 0.9 * len(calendar)):
             raise ValueError(f"{symbol} coverage below 90%")
     if seen != set(DEFAULT_SYMBOLS):
         raise ValueError("missing symbol")
     return (
-        as_table(records, TRADES),
+        as_table(records, [*TRADES, *v13.TRADE_FIELDS] if course else TRADES),
         pd.DataFrame(days),
         pd.DataFrame(omitted, columns=["symbol", "date", "reason"]),
     )
@@ -211,7 +229,7 @@ def load_panel(panel, cache, out=None):
         calendar = grid("2022-08-02", "2024-08-19")
         frames = historical(cache)
         manifest = {"history.parquet": HISTORY_SHA}
-    elif panel == "validation":
+    elif panel in ("validation", "extra"):
         path = cache / "validation.parquet"
         if fetch(path, VALIDATION_URL) != VALIDATION_SHA:
             raise ValueError("Validation snapshot checksum mismatch")
@@ -226,10 +244,15 @@ def load_panel(panel, cache, out=None):
             frame = raw[raw.symbol == symbol].set_index("timestamp")[PRICE].sort_index()
             frame.index = frame.index.tz_convert(NY).tz_localize(None)
             frames.append((symbol, frame))
-        calendar, coverage = common_sessions(frames, grid("2025-03-28", "2026-09-28"))
+        full = grid("2025-03-28", "2026-09-28")
+        calendar, coverage = common_sessions(frames, full)
+        if panel == "extra":
+            # Separate retrospective diagnostic. Never add these dates to the original seven.
+            calendar = {d: idx for d, idx in full.items() if d not in calendar}
+            coverage["included"] = ~coverage["included"]
         if out is not None:
             out.mkdir(exist_ok=True, parents=True)
-            coverage.to_csv(out / "validation_coverage.csv")
+            coverage.to_csv(out / f"{panel}_coverage.csv")
     elif panel == "recent":
         calendar = grid("2026-11-30", "2026-12-17")
         manifest = {}
@@ -258,6 +281,9 @@ def run(
     multi=False,
     quality=False,
     adaptive=False,
+    course=False,
+    second=False,
+    manage_exits=False,
 ):
     mode = suite(
         timed=timed,
@@ -267,7 +293,12 @@ def run(
         multi=multi,
         quality=quality,
         adaptive=adaptive,
+        course=course,
+        second=second,
+        manage_exits=manage_exits,
     )
+    if panel == "extra" and mode not in ("v14", "v15"):
+        raise ValueError("The sparse extra panel requires V14 or V15")
     with stage(out, panel, "compare") as (folder, batch):
         batch.update(mode=mode, versions=SUITES[mode])
         _compare(panel, cache, folder, mode, batch)
@@ -276,7 +307,10 @@ def run(
 def _compare(panel, cache, out, mode, batch):
     versions = SUITES[mode]
     context = mode not in ("versions", "timing")
-    adaptive = mode == "v12"
+    manage_exits = mode == "v15"
+    second = mode in ("v14", "v15")
+    course = mode in ("v13", "v14", "v15")
+    adaptive = mode == "v12" or course
     frames, calendar, manifest = load_panel(panel, cache, out)
     batch["market"] = manifest
     journal = [] if mode != "versions" else None
@@ -287,15 +321,20 @@ def _compare(panel, cache, out, mode, batch):
         calendar,
         journal=journal,
         low_trades=low_trades,
+        sparse=panel == "extra",
         decisions=decisions,
         exits=mode == "exits",
         dynamic=mode == "dynamic",
         multi=mode == "v10",
         quality=mode == "v11",
         adaptive=adaptive,
+        course=course,
+        second=second,
+        manage_exits=manage_exits,
     )
     if adaptive:
-        as_table(low_trades, TRADES).to_csv(out / f"{panel}_low_first.csv", index=False)
+        fields = [*TRADES, *v13.TRADE_FIELDS] if course else TRADES
+        as_table(low_trades, fields).to_csv(out / f"{panel}_low_first.csv", index=False)
         # Keep the same trade schema even in panels with no V11/V12 fills.
         for field in (*fangfangtu_exits.v11.FIELDS, *fangfangtu_exits.v12.FIELDS):
             if field not in trades:
@@ -306,11 +345,18 @@ def _compare(panel, cache, out, mode, batch):
     ).prod() - 1
     out.mkdir(exist_ok=True, parents=True)
     if context:
-        as_table(decisions, screens(versions)).to_csv(
-            out / f"{panel}_decisions.csv", index=False
-        )
+        fields = screens(versions)
+        if course:
+            fields.extend(v13.SCREEN_FIELDS)
+        table = as_table(decisions, fields)
+        if course:
+            for field in fields:
+                if field not in table:
+                    table[field] = None
+        table.to_csv(out / f"{panel}_decisions.csv", index=False)
     if journal is not None:
-        as_table(journal, ORDERS).to_csv(out / f"{panel}_orders.csv", index=False)
+        fields = [*ORDERS, "pattern"] if course else ORDERS
+        as_table(journal, fields).to_csv(out / f"{panel}_orders.csv", index=False)
     for name, table in [
         ("trades", trades),
         ("daily", daily),
@@ -340,6 +386,7 @@ if __name__ == "__main__":
             "recent",
             "both",
             "validation",
+            "extra",
             "bridge",
             "november",
             "early_nov",
@@ -350,6 +397,15 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, default=Path("results/fft-cache"))
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--v15", action="store_true", help="Stop-loss and position management on V14"
+    )
+    mode.add_argument(
+        "--v14", action="store_true", help="Second entries and directional alignment"
+    )
+    mode.add_argument(
+        "--v13", action="store_true", help="Course patterns and broad-channel exits"
+    )
     mode.add_argument(
         "--v12", action="store_true", help="Regime-specific entries and EMA exits"
     )
@@ -372,13 +428,23 @@ if __name__ == "__main__":
         "--timed", action="store_true", help="Use stop entries and export order journal"
     )
     args = parser.parse_args()
-    if args.panel in PANELS and not (args.v10 or args.v11 or args.v12):
-        parser.error("Use --v10 or --v11 or --v12 for the holdouts")
+    if args.panel == "extra" and not (args.v14 or args.v15):
+        parser.error("The sparse extra panel requires --v14 or --v15")
+    if args.panel in PANELS and not (
+        args.v10 or args.v11 or args.v12 or args.v13 or args.v14 or args.v15
+    ):
+        parser.error("Use --v10, --v11, --v12, --v13, --v14 or --v15 for the holdouts")
     if args.panel == "validation" and not (
-        args.dynamic or args.v10 or args.v11 or args.v12
+        args.dynamic
+        or args.v10
+        or args.v11
+        or args.v12
+        or args.v13
+        or args.v14
+        or args.v15
     ):
         parser.error(
-            "validation is a complete-case diagnostic for --dynamic, --v10 or --v11 or --v12"
+            "validation is a complete-case diagnostic for --dynamic, --v10, --v11, --v12, --v13, --v14 or --v15"
         )
     args.cache.mkdir(exist_ok=True, parents=True)
     for panel in ("history", "recent") if args.panel == "both" else (args.panel,):
@@ -390,6 +456,9 @@ if __name__ == "__main__":
             multi=args.v10,
             quality=args.v11,
             adaptive=args.v12,
+            course=args.v13,
+            second=args.v14,
+            manage_exits=args.v15,
         )
         out = args.out or Path("results") / f"fft-{name}"
         run(
@@ -403,4 +472,7 @@ if __name__ == "__main__":
             multi=args.v10,
             quality=args.v11,
             adaptive=args.v12,
+            course=args.v13,
+            second=args.v14,
+            manage_exits=args.v15,
         )

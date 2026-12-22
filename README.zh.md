@@ -32,6 +32,14 @@
 
 [V12 重构复测、风险明细与实盘风控约束](docs/fangfangtu-refactor.md)
 
+[V13 课件规则、逐笔审计与关闭突破跟随的对照](docs/fangfangtu-v13.md) · `python -m engine.fangfangtu_compare --v13 --panel history --out results/fft-v13-verified`
+
+[V14 二次入场、方向筛选与等笔数随机对照](docs/fangfangtu-v14.md) · [信号和挂单明细](docs/fangfangtu-results/v14_signals.csv) · `python -m engine.fangfangtu_compare --v14 --panel history --out results/fft-v14-verified`
+
+[V15 止损收紧与顺势持仓管理、同入场逐笔对照](docs/fangfangtu-v15.md) · [同入场逐笔对照](docs/fangfangtu-results/v15_paired.csv) · `python -m engine.fangfangtu_compare --v15 --panel history --out results/fft-v15-verified`
+
+[V15 冻结锁、前瞻样本外追踪与 Alpaca Paper 接入说明](docs/fangfangtu-v15-forward.md) · [冻结锁清单](docs/fangfangtu-results/v15_freeze.json) · `python -m paper.fangfangtu_v15 forward --source yahoo`
+
 ## 怎么跑
 
 ```bash

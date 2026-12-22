@@ -113,6 +113,8 @@ def verify_multi(r, tape, start, side):
     assert r.phase == label and r.climax_ok == (label != "climax" or bias != side)
     swing = (0 < age <= 12 and bias == side) or (bias == 0 and fast == slow == side)
     assert r.style == ("swing" if swing else "scalp")
+    if getattr(r, "step", 0):
+        return  # Course objectives have their own independent cost test.
     entry = round(r.entry_stop * 10000) * side
     risk = entry - round(r.initial_stop * 10000) * side
     reward = round(r.target * 10000) * side // 100 * 100 - entry
@@ -252,9 +254,16 @@ def verify_context(r, tape, clock, previous):
     else:
         expected = "pass"
     assert r.location == expected
+    if getattr(r, "step", 0):
+        return verify_course(r, tape[:start], side, entry, reject)
     allowed = r.good and r.location == "pass" and r.room_ok
     assert allowed == (r.decision in ("eligible", "in_position"))
-    assert (r.decision == "eligible") == pd.notna(r.V7_status)
+    if hasattr(r, "step"):
+        assert r.pattern == "strict_second" and r.step == 0 and allowed
+        assert r.cost_ok and r.pattern_ok and r.trend_ok and r.reversal_ok
+        assert all((r.opening_ok, r.higher_ok, r.always_ok, r.climax_ok))
+    else:
+        assert (r.decision == "eligible") == pd.notna(r.V7_status)
     if hasattr(r, "cost_ok"):
         if not allowed:
             assert pd.isna(r.cost_ok) and pd.isna(r.net_room_r)
@@ -282,3 +291,116 @@ def verify_context(r, tape, clock, previous):
             ):
                 verify_quality(r, tape[:start].reshape(-1, 5, 4) * side, side, entry)
         assert r.cost_ok == (ratio >= 1 or isclose(ratio, 1, abs_tol=1e-12, rel_tol=0))
+
+
+def verify_course(r, tape, side, entry, reject):
+    """Reconstruct V13 targets, structure and filters from the pre-order prefix."""
+    raw = tape.reshape(-1, 5, 4)
+    hi, lo = (1, 2) if side == 1 else (2, 1)
+    blocks = raw * side
+    high = blocks[:, :, hi].max(axis=1)
+    low = blocks[:, :, lo].min(axis=1)
+    op, close = blocks[:, 0, 0], blocks[:, -1, 3]
+    strong = (
+        (close > op) & (2 * (close - op) >= high - low) & (3 * close >= 2 * high + low)
+    )
+    assert strong[-1]
+    top, bottom = max(high[-13:-1]), min(low[-13:-1])
+    if r.pattern in ("follow", "retest"):
+        delays = [0] if r.pattern == "follow" else range(1, 4)
+        for delay in delays:
+            k = len(close) - delay - 2
+            if k < 10:
+                continue
+            cap, base = max(high[k - 10 : k]), min(low[k - 10 : k])
+            if not (strong[k : k + 2].all() and close[k + 1] > close[k] > cap > base):
+                continue
+            if delay and not (
+                low[-1] <= cap
+                and (low[k + 2 : -1] > cap).all()
+                and (close[k + 2 :] > cap).all()
+            ):
+                continue
+            target, floor = 2 * cap - base, min(low[k:])
+            break
+        else:
+            raise AssertionError("Missing breakout")
+        step, swing = 1, True
+    elif r.pattern.startswith("pullback_"):
+        assert r.relative_direction == 1 and high[-1] < top
+        peak = np.flatnonzero(high[:-1] == top)[-1]
+        attempts = []
+        active = False
+        for j in range(peak + 1, len(high)):
+            if high[j] >= (ceil(high[j - 1] / 100) + 1) * 100:
+                active = False
+            elif low[j] < low[j - 1]:
+                if active:
+                    attempts[-1] = min(attempts[-1], low[j])
+                else:
+                    attempts.append(low[j])
+                active = True
+        assert active and 1 <= len(attempts) <= 3
+        assert r.pattern == f"pullback_{len(attempts)}"
+        target, floor = top, min(low[peak + 1 :])
+        step, swing = 2, r.regime != "broad"
+        if len(attempts) == 1:
+            assert swing and 2 * floor >= top + bottom
+        if not swing:
+            assert 2 * floor <= top + bottom
+        if len(attempts) == 3:
+            assert np.all(np.diff(attempts) < 0)
+    elif r.pattern == "range_failure":
+        assert (
+            r.regime == "range"
+            and low[-1] < bottom < close[-1]
+            and 2 * high[-1] < top + bottom
+        )
+        target, floor = (top + bottom) // 2, low[-1]
+        step, swing = 3, False
+    else:
+        assert r.pattern == "mtr" and close[-1] > high[-2]
+        for k in range(len(high) - 3, max(11, len(high) - 8), -1):
+            if not strong[k] or close[k] <= max(high[k - 3 : k]):
+                continue
+            w = slice(k - 12, k)
+            if classify(high[w], low[w], close[w], op[w])[1] != -1:
+                continue
+            target, base, floor = max(high[w]), min(low[w]), min(low[k + 1 :])
+            if (
+                4 * abs(floor - base) <= target - base
+                and floor < low[k]
+                and min(close[k + 1 :]) >= base
+            ):
+                break
+        else:
+            raise AssertionError("Missing reversal")
+        step, swing = 4, True
+    assert r.step == step and r.setup_context == ("trend" if swing else r.regime)
+    structure = (ceil(floor / 100) - 1) * 100
+    stop = max(structure, (ceil(min(low[-10:]) / 100) - 1) * 100)
+    assert structure == side * round(r.structure_stop * 10000)
+    assert stop == side * round(r.initial_stop * 10000)
+    for level in (r.previous_level, r.opening_level, r.session_level):
+        if pd.notna(level) and side * round(level * 10000) > close[-1]:
+            target = min(target, side * round(level * 10000))
+    target = target // 100 * 100
+    assert target == side * round(r.objective * 10000)
+    cost = abs(entry) * 0.0006 + 200
+    assert isclose(
+        r.net_room_r, (target - entry - cost) / (entry - stop + cost), abs_tol=1e-12
+    )
+    assert r.cost_ok == ((target - 2 * entry + stop - 400) * 10000 >= 12 * abs(entry))
+    verify_multi(r, tape, len(tape), side)
+    if not all((r.opening_ok, r.higher_ok, r.always_ok, r.climax_ok)):
+        expected = "background"
+    elif reject:
+        expected = "rejected_level"
+    elif (
+        step == 2
+        and close[-1] <= pd.Series(close).ewm(span=20, adjust=False).mean().iat[-1]
+    ):
+        expected = "ema"
+    else:
+        expected = "eligible" if r.cost_ok else "room_after_cost"
+    assert r.decision == expected
