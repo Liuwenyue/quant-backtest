@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
 from math import isclose
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -50,6 +52,15 @@ DEFAULT_RECENT_SHA = REPO_ROOT / "docs/fangfangtu-results/recent_sha256.json"
 ROLE_NOT_OFFICIAL = "not official"
 
 
+def _session_closed(session, cutoff: pd.Timestamp) -> bool:
+    # Allow the feed five minutes after the exchange's actual close to settle.
+    return nyse().session_close(session) + timedelta(minutes=5) <= cutoff
+
+
+def yahoo_session_closed(day: str) -> bool:
+    return nyse().is_session(day) and _session_closed(day, pd.Timestamp.now(tz="UTC"))
+
+
 def completed_forward_sessions(
     start_date: str | None = None,
     end_date: str | None = None,
@@ -74,8 +85,7 @@ def completed_forward_sessions(
     if cutoff.tzinfo is None:
         cutoff = cutoff.tz_localize("UTC")
     for session in cal.sessions_in_range(first, last):
-        # Wait 5 minutes past regular NYSE close before archiving a completed day.
-        if cal.session_close(session) + timedelta(minutes=5) <= cutoff:
+        if _session_closed(session, cutoff):
             sessions.append(str(session.date()))
     return sessions
 
@@ -102,11 +112,38 @@ def _parse_yahoo_json(path: Path, symbol: str, day: str) -> pd.DataFrame:
     return frame
 
 
+def _session_coverage(
+    frame: pd.DataFrame,
+    symbol: str,
+    day: str,
+    index: pd.DatetimeIndex,
+    *,
+    require_complete: bool,
+) -> tuple[int, int, str]:
+    expected = len(index)
+    present = int(frame.index.isin(index).sum())
+    _, _, reason = next(valid_days(frame, {day: index}))
+    if reason and require_complete:
+        raise ValueError(f"{symbol} {day}: {present}/{expected} minutes, {reason}")
+    return present, expected, reason
+
+
+def _read_yahoo_day(path: Path, symbol: str, day: str) -> tuple[pd.DataFrame, str]:
+    frame = _parse_yahoo_json(path, symbol, day)
+    index = grid(day, day).get(day)
+    if index is None:
+        raise ValueError(f"{symbol} {day} is not an NYSE session")
+    _session_coverage(frame, symbol, day, index, require_complete=True)
+    return frame, digest(path)
+
+
 def fetch_yahoo_day(symbol: str, day: str, snap_dir: Path) -> tuple[pd.DataFrame, str]:
-    """Fetch once and pin an immutable per-day Yahoo 1m JSON snapshot."""
+    """Pin only complete regular sessions. Never replace an existing snapshot."""
     snap_dir.mkdir(parents=True, exist_ok=True)
     path = snap_dir / f"{symbol}_{day}.json"
-    if not path.exists():
+    if path.exists():
+        return _read_yahoo_day(path, symbol, day)
+    with TemporaryDirectory(dir=snap_dir) as tmp:
         start_et = pd.Timestamp(f"{day} 00:00:00", tz=NY)
         end_et = start_et + pd.Timedelta(days=1)
         a, b = (
@@ -117,7 +154,7 @@ def fetch_yahoo_day(symbol: str, day: str, snap_dir: Path) -> tuple[pd.DataFrame
             f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
             f"?interval=1m&period1={a}&period2={b}"
         )
-        temp = path.with_suffix(".part")
+        temp = Path(tmp) / path.name
         subprocess.run(
             [
                 "curl",
@@ -136,10 +173,13 @@ def fetch_yahoo_day(symbol: str, day: str, snap_dir: Path) -> tuple[pd.DataFrame
             ],
             check=True,
         )
-        # Validate JSON structure before committing the immutable snapshot.
-        _parse_yahoo_json(temp, symbol, day)
-        temp.replace(path)
-    return _parse_yahoo_json(path, symbol, day), digest(path)
+        result = _read_yahoo_day(temp, symbol, day)
+        try:
+            path.hardlink_to(temp)
+        except FileExistsError:
+            # A concurrent reader pinned its snapshot first.
+            return _read_yahoo_day(path, symbol, day)
+        return result
 
 
 def fetch_alpaca_day(
@@ -379,6 +419,106 @@ def evaluate_preregistered_gates(
     }
 
 
+def _validate_yahoo_ledger(
+    out: Path, manifest: dict, *, custom: bool, now_utc: datetime | None
+) -> None:
+    """Refuse to silently recreate or overwrite damaged archive files."""
+    if manifest.get("audit_verified") is not True or not manifest.get("outputs"):
+        raise ValueError("Missing audit or outputs in existing Yahoo ledger")
+    dates = manifest.get("dates", [])
+    if (
+        not dates
+        or dates != sorted(set(dates))
+        or not set(dates).issubset(completed_forward_sessions(now_utc=now_utc))
+    ):
+        raise ValueError("Invalid or unclosed session dates in Yahoo ledger")
+    if manifest.get("gates", {}).get("forward_sessions") != len(dates):
+        raise ValueError("Yahoo session count does not match ledger dates")
+    for name, sha in manifest["outputs"].items():
+        path = out / name
+        if path.name != name or not path.is_file() or digest(path) != sha:
+            raise ValueError(f"Missing or modified forward output: {name}")
+    if custom:
+        return
+    expected = {f"{s}_{d}.json" for d in dates for s in DEFAULT_SYMBOLS}
+    if set(manifest["snapshots"]) != expected:
+        raise ValueError("Archived Yahoo snapshot list does not match ledger dates")
+    for name in sorted(expected):
+        if not (out / "snapshots" / name).is_file():
+            raise ValueError(f"Missing archived forward snapshot: {name}")
+
+
+def _publish_yahoo(
+    out: Path, staged: Path, original: bytes | None, manifest: dict
+) -> dict:
+    """Publish after audit. Serialize writers and roll back ordinary I/O failures."""
+    manifest_path = out / "forward_manifest.json"
+    with ExitStack() as lock, ExitStack() as rollback:
+        marker = out / ".publishing"
+        marker.mkdir()
+        lock.callback(marker.rmdir)
+        current = manifest_path.read_bytes() if manifest_path.exists() else None
+        if current != original:
+            raise RuntimeError(
+                "Forward ledger changed during replay. Retry the update."
+            )
+        previous = json.loads(original) if original is not None else None
+        if (
+            previous is not None
+            and previous["outputs"].keys() != manifest["outputs"].keys()
+        ):
+            raise ValueError("Forward report list changed since the last audit")
+
+        # Recheck both inputs and outputs under the writer lock. Downloads and
+        # replay can take minutes, during which the manifest alone may not change.
+        pending = []
+        for name, sha in manifest["snapshots"].items():
+            if name.endswith(".custom"):
+                continue  # Injected data providers own their snapshot storage.
+            snapshot = staged / "snapshots" / name
+            if snapshot.is_file():
+                pending.append(snapshot)
+            else:
+                snapshot = out / "snapshots" / name
+            if not snapshot.is_file() or digest(snapshot) != sha:
+                raise ValueError(f"Snapshot changed during replay: {name}")
+        for name, sha in manifest["outputs"].items():
+            if digest(staged / name) != sha:
+                raise ValueError(f"Staged forward output changed during replay: {name}")
+            target = out / name
+            if previous is None:
+                if target.exists():
+                    raise ValueError(f"Unexpected forward output during replay: {name}")
+            elif not target.is_file() or digest(target) != previous["outputs"][name]:
+                raise ValueError(f"Forward output changed during replay: {name}")
+
+        if previous is not None and previous["dates"] == manifest["dates"]:
+            if dict(manifest, updated_at_utc=previous["updated_at_utc"]) != previous:
+                raise ValueError(
+                    "Yahoo replay differs from the last audit for the same dates"
+                )
+            return previous
+
+        for snapshot in pending:
+            target = out / "snapshots" / snapshot.name
+            target.parent.mkdir(exist_ok=True)
+            target.hardlink_to(snapshot)
+            rollback.callback(target.unlink)
+
+        for name in manifest["outputs"]:
+            target = out / name
+            if target.exists():
+                backup = staged / (name + ".old")
+                backup.hardlink_to(target)
+                rollback.callback(backup.replace, target)
+            else:
+                rollback.callback(target.unlink, missing_ok=True)
+            (staged / name).replace(target)
+        (staged / manifest_path.name).replace(manifest_path)
+        rollback.pop_all()
+        return manifest
+
+
 def run_forward(
     *,
     source: str = "yahoo",
@@ -396,17 +536,13 @@ def run_forward(
     if source not in ("yahoo", "alpaca"):
         raise ValueError("source must be 'yahoo' or 'alpaca'")
     freeze = verify_freeze(freeze_path)
-    research_end = freeze["research_end_date"]
     out = Path(out_dir) if out_dir is not None else (DEFAULT_FORWARD_ROOT / source)
     out.mkdir(parents=True, exist_ok=True)
-    snap_dir = out / "snapshots"
-
     manifest_path = out / "forward_manifest.json"
-    existing_manifest = (
-        json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest_path.exists()
-        else None
-    )
+    original = manifest_path.read_bytes() if manifest_path.exists() else None
+    existing_manifest = json.loads(original) if original is not None else None
+    if source == "yahoo" and original is None and any(out.glob("forward_*.csv")):
+        raise ValueError("Missing forward_manifest.json for existing Yahoo reports")
     if existing_manifest is not None:
         if existing_manifest.get("source") != source:
             raise ValueError(
@@ -417,6 +553,12 @@ def run_forward(
                 "Freeze hash in existing forward ledger differs from current v15_freeze.json"
             )
 
+        if source == "yahoo":
+            _validate_yahoo_ledger(
+                out, existing_manifest, custom=fetcher is not None, now_utc=now_utc
+            )
+
+    research_end = freeze["research_end_date"]
     existing_dates = (
         list(existing_manifest.get("dates", [])) if existing_manifest else []
     )
@@ -435,9 +577,10 @@ def run_forward(
     archived_hashes: dict[str, str] = (
         dict(existing_manifest.get("snapshots", {})) if existing_manifest else {}
     )
+    snap_dir = out / "snapshots"
     cal = nyse()
     anchor_day = str(cal.previous_session(all_dates[0]).date())
-    anchor_included = False
+    anchor = None
     per_symbol_parts: dict[str, list[pd.DataFrame]] = {s: [] for s in DEFAULT_SYMBOLS}
     coverage_rows = []
 
@@ -447,46 +590,113 @@ def run_forward(
             for s in DEFAULT_SYMBOLS
         }
         if all(df is not None for df in anchors.values()):
-            anchor_included = True
+            anchor = anchor_day
             for s in DEFAULT_SYMBOLS:
                 per_symbol_parts[s].append(anchors[s])
 
-    for day in all_dates:
-        day_cal = grid(day, day)
-        for symbol in DEFAULT_SYMBOLS:
-            if fetcher is not None:
-                df, sha = fetcher(symbol, day, snap_dir)
-                snap_name = f"{symbol}_{day}.custom"
-            elif source == "yahoo":
-                df, sha = fetch_yahoo_day(symbol, day, snap_dir)
-                snap_name = f"{symbol}_{day}.json"
-            else:
-                df, sha = fetch_alpaca_day(client, symbol, day, snap_dir)
-                snap_name = f"{symbol}_{day}.csv"
-            if snap_name in archived_hashes and archived_hashes[snap_name] != sha:
-                raise ValueError(f"Archived forward snapshot was modified: {snap_name}")
-            archived_hashes[snap_name] = sha
-            per_symbol_parts[symbol].append(df)
-            (_, _, reason) = next(valid_days(df, day_cal))
-            coverage_rows.append(
-                {
-                    "date": day,
-                    "symbol": symbol,
-                    "expected_minutes": len(day_cal[day]),
-                    "present_minutes": int(df.index.isin(day_cal[day]).sum()),
-                    "valid": reason == "",
-                    "reason": reason,
-                    "snapshot": snap_name,
-                    "sha256": sha,
-                }
-            )
+    if (
+        source == "yahoo"
+        and existing_manifest
+        and existing_dates[0] == all_dates[0]
+        and existing_manifest.get("anchor_day") != anchor
+    ):
+        raise ValueError("Previous-session anchor changed since the last Yahoo replay")
 
-    frames = [(s, pd.concat(per_symbol_parts[s]).sort_index()) for s in DEFAULT_SYMBOLS]
-    full_dates = ([anchor_day] if anchor_included else []) + all_dates
-    full_calendar = {}
-    for d in full_dates:
-        full_calendar.update(grid(d, d))
+    workspace = (
+        TemporaryDirectory(dir=out, prefix=".forward-")
+        if source == "yahoo"
+        else nullcontext(out)
+    )
+    with workspace as tmp:
+        staged = Path(tmp)
+        full_calendar = grid(anchor, anchor) if anchor else {}
+        for day in all_dates:
+            day_cal = grid(day, day)
+            full_calendar.update(day_cal)
+            for symbol in DEFAULT_SYMBOLS:
+                if fetcher is not None:
+                    df, sha = fetcher(symbol, day, snap_dir)
+                    snap_name = f"{symbol}_{day}.custom"
+                elif source == "yahoo":
+                    snap_name = f"{symbol}_{day}.json"
+                    path = snap_dir / snap_name
+                    if path.exists():
+                        df, sha = _parse_yahoo_json(path, symbol, day), digest(path)
+                    else:
+                        df, sha = fetch_yahoo_day(symbol, day, staged / "snapshots")
+                else:
+                    df, sha = fetch_alpaca_day(client, symbol, day, snap_dir)
+                    snap_name = f"{symbol}_{day}.csv"
+                present, expected, reason = _session_coverage(
+                    df, symbol, day, day_cal[day], require_complete=source == "yahoo"
+                )
+                if snap_name in archived_hashes and archived_hashes[snap_name] != sha:
+                    raise ValueError(
+                        f"Archived forward snapshot was modified: {snap_name}"
+                    )
+                archived_hashes[snap_name] = sha
+                per_symbol_parts[symbol].append(df)
+                coverage_rows.append(
+                    {
+                        "date": day,
+                        "symbol": symbol,
+                        "expected_minutes": expected,
+                        "present_minutes": present,
+                        "valid": reason == "",
+                        "reason": reason,
+                        "snapshot": snap_name,
+                        "sha256": sha,
+                    }
+                )
 
+        frames = [
+            (s, pd.concat(per_symbol_parts[s]).sort_index()) for s in DEFAULT_SYMBOLS
+        ]
+        tables, gates = _replay_forward(
+            frames,
+            full_calendar,
+            all_dates,
+            freeze["preregistered_criteria"],
+            require_complete=source == "yahoo",
+        )
+        tables["forward_coverage.csv"] = pd.DataFrame(coverage_rows)
+        output_hashes = {}
+        for filename, df in tables.items():
+            target = staged / filename
+            df.to_csv(target, index=False)
+            output_hashes[filename] = digest(target)
+
+        manifest = {
+            "schema": "fangfangtu_v15_forward_v1",
+            "role": ROLE_NOT_OFFICIAL,
+            "source": source,
+            "freeze_sha256": freeze["freeze_sha256"],
+            "research_end_date": research_end,
+            "anchor_day": anchor,
+            "dates": all_dates,
+            "updated_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
+            "audit_verified": True,
+            "snapshots": dict(sorted(archived_hashes.items())),
+            "outputs": dict(sorted(output_hashes.items())),
+            "gates": gates,
+        }
+        (staged / "forward_manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if source == "yahoo":
+            return _publish_yahoo(out, staged, original, manifest)
+        return manifest
+
+
+def _replay_forward(
+    frames: list[tuple[str, pd.DataFrame]],
+    full_calendar: dict[str, pd.DatetimeIndex],
+    all_dates: list[str],
+    criteria: dict,
+    *,
+    require_complete: bool,
+) -> tuple[dict[str, pd.DataFrame], dict]:
+    """Run the frozen engine and verify all output before publishing any files."""
     versions = SUITES["v15"]
     journal: list[dict] = []
     decisions: list[dict] = []
@@ -505,6 +715,8 @@ def run_forward(
     trades = trades_all[trades_all.date.isin(fwd_set)].reset_index(drop=True)
     daily = daily_all[daily_all.date.isin(fwd_set)].reset_index(drop=True)
     omitted = omitted_all[omitted_all.date.isin(fwd_set)].reset_index(drop=True)
+    if require_complete and not omitted.empty:
+        raise ValueError("Incomplete Yahoo sessions encountered during replay")
     low_df = as_table(
         [r for r in low_trades if r["date"] in fwd_set], [*TRADES, *v13.TRADE_FIELDS]
     )
@@ -537,9 +749,7 @@ def run_forward(
         versions=versions,
     )
 
-    gates = evaluate_preregistered_gates(
-        summary, trades, len(all_dates), freeze["preregistered_criteria"]
-    )
+    gates = evaluate_preregistered_gates(summary, trades, len(all_dates), criteria)
     tracked_summary = summary[summary.version.isin(FORWARD_TRACKED_VERSIONS)].copy()
 
     tables = {
@@ -552,30 +762,6 @@ def run_forward(
         "forward_curves.csv": curves,
         "forward_excursions.csv": excursions,
         "forward_risk.csv": risk_df,
-        "forward_coverage.csv": pd.DataFrame(coverage_rows),
         "forward_omitted.csv": omitted,
     }
-    output_hashes = {}
-    for filename, df in tables.items():
-        target = out / filename
-        df.to_csv(target, index=False)
-        output_hashes[filename] = digest(target)
-
-    manifest = {
-        "schema": "fangfangtu_v15_forward_v1",
-        "role": ROLE_NOT_OFFICIAL,
-        "source": source,
-        "freeze_sha256": freeze["freeze_sha256"],
-        "research_end_date": research_end,
-        "anchor_day": anchor_day if anchor_included else None,
-        "dates": all_dates,
-        "updated_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
-        "audit_verified": True,
-        "snapshots": dict(sorted(archived_hashes.items())),
-        "outputs": dict(sorted(output_hashes.items())),
-        "gates": gates,
-    }
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    return manifest
+    return tables, gates

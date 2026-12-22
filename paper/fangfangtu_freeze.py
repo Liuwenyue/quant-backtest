@@ -102,16 +102,16 @@ def verify_freeze(path: Path = DEFAULT_FREEZE_PATH) -> dict:
         raise FreezeViolationError(f"Freeze manifest self-hash mismatch in {path}")
 
     current = build_freeze_manifest()
-    checks = (
-        ("engine_source_sha256", "engine source files changed since V15 freeze"),
-        ("strategy_configs", "strategy configs changed since V15 freeze"),
-        ("symbols", "symbol universe changed since V15 freeze"),
-        ("risk_budget", "risk budget changed since V15 freeze"),
-        ("cost_per_side", "commission assumption changed since V15 freeze"),
-        ("tick_size", "tick size changed since V15 freeze"),
-        ("research_end_date", "research end date changed since V15 freeze"),
-    )
-    for field, reason in checks:
-        if locked.get(field) != current.get(field):
-            raise FreezeViolationError(f"Freeze violation: {reason} ({field})")
+    # Check the whole protocol, including archive hashes and pre-registered gates.
+    # A valid self-hash alone only establishes consistency within the file.
+    for field in sorted((locked.keys() | current.keys()) - {"freeze_sha256"}):
+        if (
+            field not in locked
+            or field not in current
+            or locked[field] != current[field]
+        ):
+            label = field.replace("_", " ")
+            raise FreezeViolationError(
+                f"Freeze violation: {label} changed since V15 freeze ({field})"
+            )
     return locked

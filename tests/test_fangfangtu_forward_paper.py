@@ -7,12 +7,14 @@ import threading
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
 from engine.fangfangtu_context import prior_range
 from engine.fangfangtu_expand import grid
+from paper import fangfangtu_forward as forward
 from paper.broker import (
     KEY_ENV_VAR,
     SECRET_ENV_VAR,
@@ -26,6 +28,7 @@ from paper.fangfangtu_forward import (
     _load_research_anchor,
     completed_forward_sessions,
     evaluate_preregistered_gates,
+    fetch_yahoo_day,
     run_forward,
 )
 from paper.fangfangtu_freeze import (
@@ -40,6 +43,7 @@ from paper.fangfangtu_v15 import (
     FangfangtuPaperSession,
     evaluate_latest_v15_intent,
     inspect_session_intents,
+    main,
 )
 
 FAKE_KEY = "PK_V15_TEST_KEY_0001"
@@ -49,6 +53,225 @@ FAKE_SECRET = "SK_V15_TEST_SECRET_9999"
 def _flat_day(day: str) -> pd.DataFrame:
     idx = grid(day, day)[day]
     return pd.DataFrame(100.0, index=idx, columns=["open", "high", "low", "close"])
+
+
+def _yahoo_payload(symbol, bars):
+    times = bars.index.tz_localize("America/New_York")
+    result = {
+        "meta": {"symbol": symbol, "exchangeTimezoneName": "America/New_York"},
+        "timestamp": [int(t.timestamp()) for t in times],
+        "indicators": {"quote": [bars.to_dict(orient="list")]},
+    }
+    return json.dumps({"chart": {"result": [result]}})
+
+
+def _ledger_files(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.fixture
+def yahoo_ledger(tmp_path, monkeypatch):
+    downloads = []
+    overrides = {}
+    out = tmp_path / "yahoo"
+
+    def download(args, *, check):
+        assert check and args[0] == "curl"
+        symbol, query = args[-1].rsplit("/", 1)[1].split("?")
+        start = int(query.split("period1=")[1].split("&")[0])
+        day = str(pd.Timestamp(start, unit="s", tz="America/New_York").date())
+        downloads.append((symbol, day))
+        bars = overrides.get((symbol, day), _flat_day(day))
+        Path(args[args.index("-o") + 1]).write_text(_yahoo_payload(symbol, bars))
+
+    monkeypatch.setattr(forward, "subprocess", SimpleNamespace(run=download))
+
+    def update(day, now=None):
+        return run_forward(
+            end_date=day,
+            out_dir=out,
+            cache_dir=tmp_path,
+            now_utc=now or datetime(2026, 12, 21, 22, tzinfo=UTC),
+        )
+
+    return out, update, downloads, overrides
+
+
+def test_yahoo_incomplete_download_retries_without_advancing_ledger(yahoo_ledger):
+    out, update, downloads, overrides = yahoo_ledger
+    first, second = "2026-12-18", "2026-12-21"
+    assert update(first)["gates"]["forward_sessions"] == 1
+    original = _ledger_files(out)
+    bars = _flat_day(second)
+    overrides["AAPL", second] = bars.drop(bars.index[167])
+    with pytest.raises(
+        ValueError, match="AAPL.*2026-12-21.*389/390.*missing timestamp"
+    ):
+        update(second)
+    assert _ledger_files(out) == original
+    overrides.clear()
+    recovered = update(second)
+    assert recovered["dates"] == [first, second]
+    assert recovered["gates"]["forward_sessions"] == 2
+    assert recovered["audit_verified"]
+    assert downloads.count(("AAPL", second)) == 2
+    completed = _ledger_files(out)
+    calls = len(downloads)
+    assert update(second) == recovered
+    assert len(downloads) == calls and _ledger_files(out) == completed
+
+
+def test_yahoo_early_close_holiday_and_repeated_run(yahoo_ledger):
+    out, update, downloads, _ = yahoo_ledger
+    day = "2026-12-24"
+    before = update(None, datetime(2026, 12, 24, 18, 4, 59, tzinfo=UTC))
+    assert before["dates"][-1] == "2026-12-23"
+    downloads.clear()
+    after = update(None, datetime(2026, 12, 24, 18, 5, tzinfo=UTC))
+    assert after["dates"] == [*before["dates"], day]
+    assert downloads == [(symbol, day) for symbol in ("NVDA", "AAPL", "GOOGL")]
+    coverage = pd.read_csv(out / "forward_coverage.csv")
+    session = coverage[coverage.date == day]
+    assert len(session) == 3 and session.valid.all()
+    assert (session[["expected_minutes", "present_minutes"]] == 210).all().all()
+    downloads.clear()
+    original = _ledger_files(out)
+    modified = {name: (out / name).stat().st_mtime_ns for name in original}
+    holiday = update(None, datetime(2026, 12, 25, 21, 30, tzinfo=UTC))
+    assert holiday == after and not downloads
+    assert _ledger_files(out) == original
+    assert all(
+        (out / name).stat().st_mtime_ns == stamp for name, stamp in modified.items()
+    )
+
+
+def test_yahoo_inspect_rejects_open_session_before_fetch(monkeypatch):
+    from paper import fangfangtu_v15 as cli
+
+    monkeypatch.setattr(
+        cli, "fetch_yahoo_day", lambda *_: pytest.fail("unexpected download")
+    )
+    with pytest.raises(SystemExit, match="completed NYSE session"):
+        main(
+            ["inspect", "--symbol", "NVDA", "--date", "2035-01-03", "--source", "yahoo"]
+        )
+
+
+def test_yahoo_rechecks_snapshots_before_publication(yahoo_ledger, monkeypatch):
+    out, update, _, _ = yahoo_ledger
+    update("2026-12-18")
+    snap = out / "snapshots/NVDA_2026-12-18.json"
+    original = _ledger_files(out)
+    publish = forward._publish_yahoo
+
+    def concurrent_edit(*args, **kwargs):
+        snap.write_bytes(b"changed while replaying")
+        publish(*args, **kwargs)
+
+    monkeypatch.setattr(forward, "_publish_yahoo", concurrent_edit)
+    with pytest.raises(ValueError, match="NVDA_2026-12-18.json"):
+        update("2026-12-21")
+    original[snap.relative_to(out)] = b"changed while replaying"
+    assert _ledger_files(out) == original
+
+
+@pytest.mark.parametrize("damage", ["missing", "incomplete", "altered result"])
+def test_yahoo_preserves_damaged_archive_without_refetch(yahoo_ledger, damage):
+    out, update, downloads, _ = yahoo_ledger
+    first = "2026-12-18"
+    update(first)
+    snap = out / "snapshots" / f"AAPL_{first}.json"
+    if damage == "missing":
+        snap.unlink()
+        error = "Missing archived forward snapshot"
+    elif damage == "incomplete":
+        snap.write_text(_yahoo_payload("AAPL", _flat_day(first).iloc[1:]))
+        error = "AAPL.*2026-12-18.*389/390"
+    else:
+        (out / "forward_trades.csv").write_text("unexpected change")
+        error = "forward_trades.csv"
+    damaged = _ledger_files(out)
+    downloads.clear()
+    with pytest.raises(ValueError, match=error):
+        update("2026-12-21")
+    assert downloads == [] and _ledger_files(out) == damaged
+
+
+def test_yahoo_publish_error_rolls_back_snapshots_and_tables(yahoo_ledger, monkeypatch):
+    out, update, _, _ = yahoo_ledger
+    update("2026-12-18")
+    original = _ledger_files(out)
+    replace = Path.replace
+
+    def fail_manifest(path, target):
+        if path.name == "forward_manifest.json":
+            assert (out / "snapshots/AAPL_2026-12-21.json").exists()
+            assert (out / "forward_daily.csv").read_bytes() != original[
+                Path("forward_daily.csv")
+            ]
+            raise OSError("manifest write failed")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_manifest)
+        with pytest.raises(OSError, match="manifest write failed"):
+            update("2026-12-21")
+    assert _ledger_files(out) == original
+    assert update("2026-12-21")["gates"]["forward_sessions"] == 2
+
+
+def test_yahoo_stale_replay_cannot_clobber_newer_ledger(yahoo_ledger, monkeypatch):
+    out, update, _, _ = yahoo_ledger
+    update("2026-12-18")
+    publish = forward._publish_yahoo
+    latest = {}
+
+    def concurrent_publish(root, staged, original, manifest):
+        monkeypatch.setattr(forward, "_publish_yahoo", publish)
+        update("2026-12-21")
+        # The first writer's temporary reports are still present until it unwinds.
+        latest.update(
+            {
+                p: data
+                for p, data in _ledger_files(out).items()
+                if p.parts[0] != staged.name
+            }
+        )
+        publish(root, staged, original, manifest)
+
+    monkeypatch.setattr(forward, "_publish_yahoo", concurrent_publish)
+    with pytest.raises(RuntimeError, match="ledger changed"):
+        update("2026-12-18")
+    assert _ledger_files(out) == latest
+
+
+def test_yahoo_interrupted_download_leaves_no_partial_snapshot(tmp_path, monkeypatch):
+    def interrupted(args, *, check):
+        Path(args[args.index("-o") + 1]).write_bytes(b"partial")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(forward, "subprocess", SimpleNamespace(run=interrupted))
+    with pytest.raises(OSError, match="interrupted"):
+        fetch_yahoo_day("GOOGL", "2026-12-18", tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_yahoo_short_session_and_bad_prices(tmp_path, monkeypatch):
+    day = "2026-12-24"
+    bars = _flat_day(day)
+    assert len(bars) == 210
+
+    def download(args, *, check):
+        Path(args[args.index("-o") + 1]).write_text(_yahoo_payload("NVDA", bars))
+
+    monkeypatch.setattr(forward, "subprocess", SimpleNamespace(run=download))
+    bars.loc[bars.index[-1], "high"] = 99
+    with pytest.raises(ValueError, match="invalid OHLC"):
+        fetch_yahoo_day("NVDA", day, tmp_path)
+    assert not list(tmp_path.iterdir())
+    bars.loc[bars.index[-1], "high"] = 100
+    frame, _ = fetch_yahoo_day("NVDA", day, tmp_path)
+    assert frame.index.equals(bars.index)
 
 
 def test_freeze_manifest_integrity_and_tamper_detection(tmp_path: Path):
@@ -80,6 +303,22 @@ def test_freeze_manifest_integrity_and_tamper_detection(tmp_path: Path):
     copy_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(FreezeViolationError, match="risk budget"):
         verify_freeze(copy_path)
+
+
+@pytest.mark.parametrize(
+    "field", ["preregistered_criteria", "v15_archive_sha256", "tracked_versions"]
+)
+def test_freeze_rejects_resealed_protocol_changes(tmp_path, field):
+    from paper.fangfangtu_freeze import _canonical_sha256
+
+    path = tmp_path / "lock.json"
+    manifest = build_freeze_manifest()
+    del manifest["freeze_sha256"]
+    del manifest[field]
+    manifest["freeze_sha256"] = _canonical_sha256(manifest)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(FreezeViolationError, match=field):
+        verify_freeze(path)
 
 
 def test_completed_forward_sessions_enforces_cutoff_and_market_close():

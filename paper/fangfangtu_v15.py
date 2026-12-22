@@ -44,6 +44,7 @@ from paper.fangfangtu_forward import (
     _load_research_anchor,
     fetch_yahoo_day,
     run_forward,
+    yahoo_session_closed,
 )
 from paper.fangfangtu_freeze import (
     DEFAULT_FREEZE_PATH,
@@ -454,6 +455,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "inspect":
         verify_freeze(args.freeze)
+        if args.source == "yahoo" and not yahoo_session_closed(args.date):
+            sys.exit(
+                f"{args.date}: Yahoo inspect requires a completed NYSE session (close + 5 minutes)"
+            )
         day_index = grid(args.date, args.date)[args.date]
         prev_day = str(nyse().previous_session(args.date).date())
         prev_index = grid(prev_day, prev_day)[prev_day]
