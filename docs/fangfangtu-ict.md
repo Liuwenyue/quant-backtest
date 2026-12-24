@@ -86,7 +86,7 @@
 2. **输因在于无背景门控的高频信号、紧止损高仓位的佣金侵蚀以及缺少净 1R 空间筛选。** 纯 `ICT` 毛收益仅 +1.733%（远不足以覆盖 1,177 笔交易的双边佣金），且大量震荡/非趋势行情令“第一目标后持仓奔跑”把已到手利润反吐给保本单。
 3. **阿布体系的持仓管理无法孤立移植给无门控入场池。** `full_runner`、`lost_ema` 和 `actual_risk` 依赖 V15 前置筛选出的低频强趋势二次入场（34 笔）；套在 1,177 笔全量 ICT 信号上只会净损毛收益并放大回撤。
 
-## 复现命令
+## 复现命令（简化外壳版）
 
 引擎在 [engine/ict_2022.py](../engine/ict_2022.py)，七段输出在 `results/fft-ict/`（含纯版明细与全变体汇总 `*_variants_*.csv`）。
 
@@ -94,4 +94,64 @@
 cd quant-backtest
 .venv/bin/python -m pytest -q tests/test_ict_2022.py tests/test_fangfangtu_forward_paper.py
 .venv/bin/python -m engine.ict_2022 --panel all --out results/fft-ict
+~~~
+
+---
+
+## 严格蒸馏库版回测（`engine/ict_2022_library.py`，2026-12-24 追加）
+
+上述 `engine/ict_2022.py` 亏至 −17.07% 的根因经取证查明并非 ICT 骨架本身失效，而是四处核心简化偏离了蒸馏库原意：强制每日单向 `bias`（无 Neutral 空仓态）、用 1 小时滚动极值代替未扫荡真实流动性池（PDH/PDL 与 3 根摆动点）、41.4% 的“MSS”实为单根反弹（`u − t = 1`）、缺少折价/溢价区与最小 R 门槛且 16.7% 信号把位移 K 线自身当目标位。
+
+为此单独实现 [engine/ict_2022_library.py](../engine/ict_2022_library.py)（单元测试 [tests/test_ict_2022_library.py](../tests/test_ict_2022_library.py)，与 V15 冻结锁完全隔离），**100% 只遵循蒸馏库 `ict-workspace/concepts/` 规则**，零阿布/V15 规则、零任意 K 线跨度或美元止损下限常数：
+
+| 步 | 严格蒸馏库规则 | 蒸馏库出处 |
+|---|---|---|
+| 1 日线偏向 | 已完成前序日线 3 根摆动点 + 日线 MSS + 日线 IOF；冲突或未建立时判 **Neutral 不做单** | [daily-bias.md](../../ict-workspace/concepts/25-htf-bias/daily-bias.md)、[swing-high.md](../../ict-workspace/concepts/01-market-structure/swing-high.md) |
+| 2 NY 时段 | 2022 指数 AM（09:30–11:00）与 PM（13:30–15:55）；时段内挂单、允许时段外成交（EP18 48:30）；扫荡与 MSS 须在同一时段内（不跨午盘配对） | [killzone-times-table.md](../../ict-workspace/concepts/10-killzones/killzone-times-table.md) |
+| 3 真实未扫池 | 动态维护 `unswept` 池（PDH/PDL + 未扫日线摆动点 + 未扫 M5 确认 3 根摆动点），被扫一次即置为已扫 | [liquidity-pool.md](../../ict-workspace/concepts/02-liquidity/liquidity-pool.md)、[liquidity-sweep.md](../../ict-workspace/concepts/02-liquidity/liquidity-sweep.md) |
+| 4 真摆动点 MSS | 实体占振幅 ≥ 50% 的顺向位移 K 线（EP19 15:16）收盘严格突破最近前序已确认 3 根摆动点（STH/STL） | [mss.md](../../ict-workspace/concepts/01-market-structure/mss.md)、[displacement-definition.md](../../ict-workspace/concepts/09-displacement/displacement-definition.md) |
+| 5 折价/溢价 FVG | 严格 3 根 wick-to-wick FVG，且入场边位于扫荡极值至位移高点交易区间（dealing range）的折价区（多 `< EQ`）/ 溢价区（空 `> EQ`） | [fair-value-gap.md](../../ict-workspace/concepts/06-fair-value-gaps/fair-value-gap.md)、[dealing-range.md](../../ict-workspace/concepts/05-pd-arrays/dealing-range.md)、[discount-array.md](../../ict-workspace/concepts/05-pd-arrays/discount-array.md) |
+| 6 限价挂单 | 挂在 FVG 近边（单挂单不叠单）；**若成交前目标 DOL 池已被扫荡则自动撤单**（池被取走即不再是引力目标） | [ict-2022-model.md](../../ict-workspace/concepts/31-models/ict-2022-model.md)、[liquidity-pool.md](../../ict-workspace/concepts/02-liquidity/liquidity-pool.md) |
+| 7 结构止损 | 1/2 号 K 线逆向极值外 2 美分（EP06 36:06、EP25 43:39），沿用仓库 0.5% 风险预算 `size()` 同口径定仓 | [stop-placement-by-pd-array.md](../../ict-workspace/concepts/32-risk-management/stop-placement-by-pd-array.md) |
+| 8 对向 DOL 目标与分批 | 取入场顺向外侧最近未扫对向流动性池：`ICT_LIB_1R`（≥ 1:1 R，Vol.01 41:51）、`ICT_LIB_2R`（≥ 2:1 R，Primer 17:17）、`ICT_LIB_PARTIAL`（≥ 2:1 R，1R 平半仓→保本→余仓至 DOL） | [draw-on-liquidity.md](../../ict-workspace/concepts/02-liquidity/draw-on-liquidity.md)、[r-multiple.md](../../ict-workspace/concepts/32-risk-management/r-multiple.md)、[partial-takes.md](../../ict-workspace/concepts/32-risk-management/partial-takes.md) |
+
+### 七段同口径对照（V15 vs 简化版 ICT vs 严格蒸馏库版 ICT）
+
+| 口径（七段 852 交易日） | V15（阿布） | 简化版 ICT | **ICT_LIB_1R** | **ICT_LIB_2R** | ICT_LIB_PARTIAL |
+|---|---:|---:|---:|---:|---:|
+| 笔数 / 胜笔 | 34 / 9 | 1,177 / 491 | **36 / 18** | **35 / 14** | 35 / 17 |
+| 胜率 | 26.5% | 41.7% | **50.0%** | 40.0% | 48.6% |
+| **三股等权组合毛收益** | +0.959% | +1.733% | **+1.146%** | +1.140% | +0.607% |
+| **三股等权组合净收益（0.03%/边）** | +0.308% | −17.072% | **+0.478%** | **+0.487%** | −0.043% |
+| **组合最大回撤** | 0.921% | 19.637% | **0.678%** | 0.779% | **0.545%** |
+| **加 1 美分滑点组合净收益** | +0.184% | −20.206% | **+0.364%** | **+0.372%** | −0.157% |
+| `low_first` 路径组合净收益（歧义笔数） | +0.308% (0) | −16.880% (40) | **+0.478% (0)** | **+0.487% (0)** | −0.043% (1) |
+| **剔除最大单笔盈利后组合净收益** | −0.291% | — | **+0.133%** | −0.388% | −0.526% |
+| 逐笔净和 | +0.941% | −55.777% | **+1.439%** | **+1.476%** | −0.123% |
+
+### 分段与维度拆解
+
+| 段 | 笔数（1R / 2R） | ICT_LIB_1R 组合净收益 | ICT_LIB_2R 组合净收益 | ICT_LIB_PARTIAL 组合净收益 |
+|---|---:|---:|---:|---:|
+| july | 0 / 0 | +0.000% | +0.000% | +0.000% |
+| history | 23 / 22 | **+0.286%** | **+0.579%** | +0.102% |
+| bridge | 6 / 6 | **+0.098%** | **+0.086%** | −0.032% |
+| november | 0 / 0 | +0.000% | +0.000% | +0.000% |
+| early_nov | 0 / 0 | +0.000% | +0.000% | +0.000% |
+| recent | 2 / 2 | **+0.259%** | **+0.259%** | +0.151% |
+| validation | 5 / 5 | −0.165% | −0.435% | −0.264% |
+
+- **`ICT_LIB_1R` 全面均衡**：三只标的扣费后全部为正（NVDA 13 笔 +0.956%、AAPL 13 笔 +0.120%、GOOGL 10 笔 +0.342%），多空双正（多 16 笔 +0.465%、空 20 笔 +0.975%），AM/PM 双正（AM 8 笔 +1.335%、PM 28 笔 +0.105%），且剔除最大单笔盈利（2024-04-16 NVDA 多单 +1.033%）后组合净收益仍维持 **+0.133%**（V15 剔除最大单后转负至 −0.291%）。在 V15 亏损的 `history`（−0.580%）与 `bridge`（−0.110%）两段上，`ICT_LIB_1R` 与 `ICT_LIB_2R` 均为正收益。
+- **`ICT_LIB_PARTIAL` 印证了与 V15.4 相同的规律**：1R 平半仓 + 保本确实把回撤压到最低（0.545%），但同时切掉了 2R+ 尾部大赢家的一半收益（组合净收益从 `ICT_LIB_2R` 的 +0.487% 降至 −0.043%）。
+- **严格因果校验**：对全部七段 × 三变体的全部 106 笔成交（其中 79 笔在收盘前平仓）执行了 **158 次** `exit_time` 后 ±15% 极端未来价格替换重放，**0 处泄露**。
+- **边界与局限**：与 V15 一样，35–36 笔仍是小样本，`validation` 段（5 笔）为负（−0.165% / −0.435%），且稀疏缺股样本 `extra` 因日期不连续无法形成多日日线结构（0 笔成交）。结果足以推翻“ICT 2022 在美股日内必然大亏”的旧判断，但同样不足以证明长期实盘稳定盈利，仍需冻结后前瞻样本检验。
+
+### 复现命令（严格蒸馏库版）
+
+输出写至 `results/fft-ict-lib/`：
+
+~~~sh
+cd quant-backtest
+.venv/bin/python -m pytest -q tests/test_ict_2022_library.py tests/test_fangfangtu_forward_paper.py
+.venv/bin/python -m engine.ict_2022_library --panel all --out results/fft-ict-lib
 ~~~
