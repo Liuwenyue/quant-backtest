@@ -1,0 +1,69 @@
+{
+  "blend_version": "BLEND_50_50",
+  "blend_weights": {
+    "BROOKS_RUNNER": 0.5,
+    "ICT_LIB_1R": 0.5
+  },
+  "brooks_params": {
+    "ema_alpha": 0.09523809523809523,
+    "h1_bars": 12,
+    "max_pullback_bars": 20,
+    "min_room_r": 2.0,
+    "min_swing_pct": 0.005,
+    "variants": [
+      "BROOKS_RUNNER"
+    ]
+  },
+  "cost_per_side": 0.0003,
+  "default_symbols": [
+    "NVDA",
+    "AAPL",
+    "GOOGL"
+  ],
+  "freeze_sha256": "98fde8139a2bcbae82af1e63e211b958e8232740ab72e0464a505297c583ab76",
+  "ict_params": {
+    "variants": [
+      "ICT_LIB_1R",
+      "ICT_LIB_2R"
+    ],
+    "window_am": [
+      0,
+      17
+    ],
+    "window_pm": [
+      48,
+      76
+    ]
+  },
+  "preregistered_criteria": {
+    "max_daily_drawdown": 0.02,
+    "min_combined_trades": 30,
+    "min_forward_sessions": 120,
+    "require_net_positive_after_1c_slip": true,
+    "require_net_positive_after_fee": true,
+    "require_net_without_best_positive": true
+  },
+  "primary_versions": [
+    "ICT_LIB_1R",
+    "BROOKS_RUNNER"
+  ],
+  "research_end_date": "2026-12-17",
+  "risk_budget": 0.005,
+  "schema": "library_strict_freeze_v1",
+  "source_sha256": {
+    "engine/brooks_library.py": "132045d450e4122baf3210f6194068da055dbc4bb94f8f44b755309064c4e464",
+    "engine/constants.py": "25acf8c692c33738fff3f33292f07796df8df64fc5ec533a3008ad648dd8c32f",
+    "engine/costs.py": "6ff41c5c73e20716c243173145b6bcb22ad2122f8b7b3db9ffe5900401e36f2e",
+    "engine/fangfangtu_patterns.py": "0fad6de11bda6fdf2bbe0c27eccbc2ec74eb98e2419568b4bf6ab19a01ac4fa9",
+    "engine/fangfangtu_timing.py": "de0c23b96e90d573128ec1bb7c4f7ed8ad3b493adbe5aed03e6506ec5a288494",
+    "engine/ict_2022_library.py": "730ff7dc68505f63178a3258d005f7909b0abfe234eabae8243e595ea0687183",
+    "engine/stress.py": "81be46b4c1e66c0f4c0b4704f81561fe5f39dc92b3c031e4ae4574704118f579"
+  },
+  "tick_size": 0.01,
+  "tracked_versions": [
+    "ICT_LIB_1R",
+    "ICT_LIB_2R",
+    "BROOKS_RUNNER",
+    "BLEND_50_50"
+  ]
+}
