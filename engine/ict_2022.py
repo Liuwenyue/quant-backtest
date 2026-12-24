@@ -15,7 +15,8 @@ docs/fangfangtu-ict.md:
 
 - New York windows clipped to the session: the placement signal closes by
   bar 17 (09:30-11:00, the AM window 08:30-11:00 clipped at the open) or
-  bars 48-77 (13:30-16:00, the PM window).
+  bars 48-76 (13:30-15:55, the PM window with at least one bar left before
+  the 16:00 close).
 - HTF bias proxy: the prior complete session's close versus its open.
 - Lookback prefix: the prior complete session's final twelve five-minute
   bars seed the liquidity-pool lookback at the open with zero lookahead.
@@ -78,9 +79,9 @@ PANEL_ORDER = (
 )
 # Order placement windows in five-minute bar indices from the 09:30 open.
 # ICT indices AM 08:30-11:00 clips to bars 0-17 at the session open,
-# indices PM 13:30-16:00 is bars 48-77.
+# indices PM 13:30-16:00 runs bars 48-76 (bar 77 closes at the 16:00 bell).
 WINDOW_AM = frozenset(range(18))
-WINDOW_PM = frozenset(range(48, 78))
+WINDOW_PM = frozenset(range(48, 77))
 WINDOW = WINDOW_AM | WINDOW_PM
 ORDER_LIFE = 12  # bars the limit order stays alive after the signal close
 RISK_FLOOR = 20 * CENT  # project floor so fees cannot exceed the risk budget
@@ -358,6 +359,9 @@ def _simulate_day(orders, tape, times, bars, means, variant, *, high_first):
         )
         journal.append(record)
         if record["status"] != "filled":
+            # One resting limit order at a time: bars i .. i + ORDER_LIFE - 1
+            # are occupied until expiry, preventing stacked orders or clock rewinds.
+            busy_through = i + ORDER_LIFE - 1
             continue
         trades.append(record)
         # One shot per session: the model is a daily decision, not a

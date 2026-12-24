@@ -316,3 +316,72 @@ def test_run_day_marks_ambiguous():
     assert trades[0]["reason"] == "session_close"
     assert alt_trades[0]["reason"] == "target"
     assert trades[0]["ambiguous"] == 1
+
+
+def test_one_active_order_blocks_overlap_and_clock_rewind():
+    """An active limit order blocks overlapping signals until expiry; no clock rewind."""
+    from engine.ict_2022 import ORDER_LIFE, _simulate_day
+
+    times = _session_times(30)
+    # Flat tape at 105.0 except bar 6 dips to 101.0 (would fill order B) and bar 18 dips to 100.0 (fills order C)
+    bars = [_bar(105.0, 105.2, 104.8, 105.0) for _ in range(30)]
+    tape = _bars_to_tape(bars)
+    tape[30] = [round(105.0 * SCALE), round(105.0 * SCALE), round(101.0 * SCALE), round(105.0 * SCALE)]  # bar 6
+    tape[90] = [round(105.0 * SCALE), round(105.0 * SCALE), round(100.0 * SCALE), round(105.0 * SCALE)]  # bar 18
+    means = session_ema(bars)
+
+    # Order A at bar 3 (active bars 3..14, limit 99.0 -> expires unfilled at bar 14)
+    # Order B at bar 5 (overlapping A's window, limit 102.0 -> would fill at bar 6 if allowed)
+    # Order C at bar 15 (3 + ORDER_LIFE = 15, after A expired, limit 100.5 -> fills at bar 18)
+    orders = {
+        3: dict(side=1, entry=99 * SCALE, stop=98 * SCALE, target=106 * SCALE, signal=2, displacement=1, sweep=0),
+        5: dict(side=1, entry=102 * SCALE, stop=98 * SCALE, target=106 * SCALE, signal=4, displacement=3, sweep=2),
+        3 + ORDER_LIFE: dict(
+            side=1, entry=round(100.5 * SCALE), stop=98 * SCALE, target=106 * SCALE,
+            signal=3 + ORDER_LIFE - 1, displacement=3 + ORDER_LIFE - 2, sweep=3 + ORDER_LIFE - 3,
+        ),
+    }
+    trades, journal = _simulate_day(orders, tape, times, bars, means, "ICT", high_first=True)
+    # Journal must contain A (expired) and C (filled), NOT B (suppressed while A was resting)
+    assert [j["status"] for j in journal] == ["expired", "filled"]
+    assert len(trades) == 1
+    assert trades[0]["valid_from"] == times[5 * (3 + ORDER_LIFE)]
+    assert trades[0]["entry_time"] == times[90]
+
+
+@pytest.mark.parametrize("variant", ["ICT", "ICT_RUN", "ICT_RUN_EMA"])
+def test_strict_causality_under_future_perturbation(variant):
+    """Extreme price moves strictly after exit_time must not alter the trade record."""
+    idx = pd.date_range("2024-05-01 09:30", periods=390, freq="1min")
+    prior = [_bar(100.80, 101.20, 100.50, 100.90) for _ in range(12)]
+    sweep = _bar(100.60, 100.70, 100.20, 100.55)
+    disp = _bar(100.55, 101.40, 100.50, 101.35)
+    c3 = _bar(101.35, 101.60, 101.00, 101.45)  # entry=101.00, stop=100.18, target=101.40
+    rows_data = []
+    for b in [sweep, disp, c3]:
+        for o, h, l, c in _bars_to_tape([b]):
+            rows_data.append((o / SCALE, h / SCALE, l / SCALE, c / SCALE))
+    # Bar 3: minute 15 fills at 101.00; bar 4 drops through stop 100.18 -> exits at bar 4
+    rows_data.append((101.20, 101.25, 100.90, 101.10))
+    for _ in range(4):
+        rows_data.append((101.10, 101.15, 101.05, 101.10))
+    rows_data.append((101.10, 101.10, 100.00, 100.05))  # minute 20: stop hit at 100.18
+    while len(rows_data) < 390:
+        rows_data.append((100.05, 100.10, 100.00, 100.05))
+
+    base = pd.DataFrame(rows_data, columns=["open", "high", "low", "close"], index=idx).assign(
+        time=idx.strftime("%H:%M")
+    )
+    t_base, _, _ = run_day(base, bias=1, variant=variant, prev_bars=prior)
+    assert len(t_base) == 1
+    exit_m = base.time.tolist().index(t_base[0]["exit_time"])
+
+    for shock in (120.0, 80.0):
+        perturbed = rows_data[: exit_m + 1] + [(shock, shock + 1.0, shock - 1.0, shock)] * (
+            390 - exit_m - 1
+        )
+        df_p = pd.DataFrame(perturbed, columns=["open", "high", "low", "close"], index=idx).assign(
+            time=idx.strftime("%H:%M")
+        )
+        t_p, _, _ = run_day(df_p, bias=1, variant=variant, prev_bars=prior)
+        assert t_p == t_base
