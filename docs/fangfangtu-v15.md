@@ -72,6 +72,19 @@ V14 至 V15_cross 共 9 个版本在七段中拥有**完全相同的 34 笔入�
 
 472 次重放全部通过，确认 V15 的实际风险收紧、保本抬升和 EMA20 退出均严格因果。
 
+## 课件交叉核对（V16 探测轮，2026-12-23）
+
+阿布课件（2,819 页）全部补齐截图与 OCR 后，对第 9 章严格计数与隐含回调的分歧做了三条探针加一条附探。探针在八段上重放 V15 全管线（含候选 cost_screen 与 V10–V12 评估），对照冻结归档逐条比较 decisions 行与 V15 成交：
+
+| 探针 | 改动 | V15 结果 |
+|---|---|---|
+| (a) EMA 门 | pullback_2 被 `ema` 拒且 always_in 同向 | 八段共 0 条，无影响 |
+| (b) 等低双底 | SecondEntry 首次尝试放宽为 `b.l <= a.l` | 成交 0 增 0 减 |
+| (c) 隐含回调 | v13.pullback 腿计数放宽为 `bar.l < prev.l or bar.c < prev.l` | 40 笔成交与全部 decisions 行与归档一致 |
+| (d) D001 附探 | SecondEntry 取消「首次尝试须失败」要求 | 成交 0 增 0 减 |
+
+结论：三条课件口径差异在本数据上均不改变 V15 的决策或成交，V15 冻结不移动，不产生 V16 引擎版本。探针脚本存于工作区 `work/probe_v16_*.py`。归档 549 笔全形态成交中 follow 365 笔（118 胜，均值 −0.05%）、mtr 76、strict_second 58、pullback_2 31、pullback_1 14、retest 4、pullback_3 1，其中 structure 退出的 117 笔 0 胜（均值 −0.40%）是主要拖累，session_close 的 35 笔 +0.63%。
+
 ## 复现与检查
 
 在仓库根目录使用 macOS / Linux shell，保留 `results/fft-cache` 中的原始行情快照。
