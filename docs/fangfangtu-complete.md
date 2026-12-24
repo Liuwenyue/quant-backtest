@@ -6,6 +6,8 @@
 
 ## 一、从背景到入场的完整链路
 
+每条规则按「课件原话、项目自定、未实现」三类标注来源，逐条清单见 Skill 的 [rule-provenance.md](../../fangfangtu-price-action/references/rule-provenance.md)。
+
 多头按以下步骤判断，空头镜像。仅 NVDA、AAPL、GOOGL，美东常规时段，每天重算背景。五分钟线标记起始时间，最早 10:30 的信号在 10:35 收盘后挂单。每股同一时刻至多持有一笔。
 
 ### 1. 行情分类（课件第 12、16–18 章）
