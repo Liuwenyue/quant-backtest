@@ -85,6 +85,18 @@ V14 至 V15_cross 共 9 个版本在七段中拥有**完全相同的 34 笔入�
 
 结论：三条课件口径差异在本数据上均不改变 V15 的决策或成交，V15 冻结不移动，不产生 V16 引擎版本。探针脚本存于工作区 `work/probe_v16_*.py`。归档 549 笔全形态成交中 follow 365 笔（118 胜，均值 −0.05%）、mtr 76、strict_second 58、pullback_2 31、pullback_1 14、retest 4、pullback_3 1，其中 structure 退出的 117 笔 0 胜（均值 −0.40%）是主要拖累，session_close 的 35 笔 +0.63%。
 
+## 样本外重放（history 面板，2026-12-24）
+
+七段面板已被 V1–V14 反复研究，存在选样风险。用 [work/oos_replay.py](../work/oos_replay.py) 把冻结 V15 引擎原样重放在 history 面板（2022-08-02 至 2024-08-19，515 个完整交易日，规则冻结于 2026-12-17，数据止于 2024-08-19，时序上完全在冻结之前且未进入 V1–V15 调参回路）。引擎不改动，只换面板。
+
+| 版本 | 成交 | 胜笔 | 毛收益 | 净收益 | 最大回撤 | 加一美分滑点 |
+|---|---:|---:|---:|---:|---:|---:|
+| V14 | 14 | 3 | −0.180% | −0.442% | 0.495% | −0.494% |
+| V15 | 14 | 3 | −0.318% | −0.580% | 0.633% | −0.633% |
+| V15_bias | 21 | 5 | +0.342% | −0.062% | 1.001% | −0.136% |
+
+逐股：NVDA 10 笔 3 胜净 −0.953%，AAPL 0 笔，GOOGL 4 笔 0 胜净 −0.789%。这与七段归档的 history 段（14 笔 −0.580%）逐笔一致，确认管线对齐。样本外结论是 V15 在这段两年数据上相对 V14 没有改善（−0.580% 对 −0.442%），且 V15 的七段优势（+0.308%）在纯样本外未复现。原因是该段没有 V15 依赖的大赢家单，NVDA 与 GOOGL 各 3 胜 0 大盈利。冻结后的 forward 台账（12-18 至 12-23 共 4 日）0 笔成交，22 条候选全部被拒，样本仍在累积，见 [前瞻协议](fangfangtu-v15-forward.md)。
+
 ## 复现与检查
 
 在仓库根目录使用 macOS / Linux shell，保留 `results/fft-cache` 中的原始行情快照。
@@ -106,6 +118,7 @@ do
 done
 PYTHONPATH=. .venv/bin/python tests/check_v15_cutoffs.py
 .venv/bin/python -m pytest -o addopts='' -q tests -k 'not AAOI' --tb=short
+.venv/bin/python work/oos_replay.py
 ~~~
 
 独立逐分钟审计覆盖全部八个样本段共 7,367 条候选记录、662 张订单、546 笔主路径成交（七段 6,395 条候选、568 张订单、464 笔成交）及全部低点优先路径。V12.3（48 笔）、V14（34 笔）和 V14_bias（55 笔）与此前 V14 归档逐笔一致。V15 全部八份汇总 CSV 重复生成后逐字节一致。[持仓管理代码](../engine/fangfangtu_management.py) · [策略配置](../engine/fangfangtu_registry.py) · [单元测试](../tests/test_fangfangtu_v15.py) · [冻结锁清单](fangfangtu-results/v15_freeze.json) · [前瞻样本外追踪与 Paper 说明](fangfangtu-v15-forward.md)
