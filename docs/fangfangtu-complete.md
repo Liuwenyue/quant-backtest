@@ -6,7 +6,7 @@
 
 ## 一、从背景到入场的完整链路
 
-每条规则按「课件原话、项目自定、未实现」三类标注来源，逐条清单见 Skill 的 [rule-provenance.md](../../fangfangtu-price-action/references/rule-provenance.md)。
+每条规则按「课件原话、项目自定、未实现」三类标注来源，逐条清单见 Skill 的 [rule-provenance.md](../../fangfangtu-price-action/references/strategy/rule-provenance.md)。
 
 多头按以下步骤判断，空头镜像。仅 NVDA、AAPL、GOOGL，美东常规时段，每天重算背景。五分钟线标记起始时间，最早 10:30 的信号在 10:35 收盘后挂单。每股同一时刻至多持有一笔。
 
@@ -171,7 +171,7 @@ V13 曾把突破跟随、首次回踩、通道回调、区间失败突破、主�
 
 ## 四、原片与课件的分歧记录
 
-以下两条分歧指阿布的视频原片与课件在同一概念上的口径差异，完整证据见 Skill 的 [disagreements.md](../../fangfangtu-price-action/references/disagreements.md)。两边都保留，未擅自合并。12 月 23 日探针重放八段 V15，两条分歧在本数据上均 0 增 0 减，V15 冻结不移动。
+以下两条分歧指阿布的视频原片与课件在同一概念上的口径差异，完整证据见 Skill 的 [disagreements.md](../../fangfangtu-price-action/references/strategy/disagreements.md)。两边都保留，未擅自合并。12 月 23 日探针重放八段 V15，两条分歧在本数据上均 0 增 0 减，V15 冻结不移动。
 
 ### D001　严格高二是否要求先跌破高一信号线低点
 
