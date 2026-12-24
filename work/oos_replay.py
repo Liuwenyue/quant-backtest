@@ -1,10 +1,12 @@
-"""Out-of-sample replay of frozen V15 on a disjoint panel.
+"""Standalone replay of frozen V15 on the history research subpanel.
 
-The seven research panels were repeatedly studied while V1-V15 were built, so
-they carry selection risk. This script replays the frozen V15 engine on the
-history panel (2022-08-02 to 2024-08-19), which ends before the freeze date
-2026-12-17 and never entered the V1-V15 tuning loop. The engine is loaded
-unchanged from the freeze; only the panel changes.
+Note: the history panel (2022-08-02 to 2024-08-19, 515 sessions) is the
+largest segment *within* the seven research panels (60% of the 852 days,
+14 of the 34 V15 trades), NOT a disjoint out-of-sample panel outside the
+V1-V15 development loop. This script replays the frozen V15 engine on
+history alone to verify archive alignment and inspect that two-year
+subperiod directly. True post-freeze out-of-sample tracking lives in
+``paper/fangfangtu_forward.py`` (dates after 2026-12-17).
 """
 
 from __future__ import annotations
